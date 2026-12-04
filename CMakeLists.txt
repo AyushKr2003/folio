@@ -11,7 +11,6 @@ include(GNUInstallDirs)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTORCC ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
@@ -21,6 +20,10 @@ endif()
 option(BUILD_TESTING "Build the tests" ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Concurrent)
+# On Qt 6.10+, Qt6Gui no longer auto-loads Qt6::GuiPrivate; request it
+# explicitly so Wayland xdg-foreign-v2 support stays enabled.
+set(QT_NO_PRIVATE_MODULE_WARNING ON)
+find_package(Qt6 QUIET OPTIONAL_COMPONENTS GuiPrivate)
 if(BUILD_TESTING)
   find_package(Qt6 REQUIRED COMPONENTS Test)
 endif()
@@ -42,6 +45,11 @@ target_link_libraries(folio_core PUBLIC
 if(WAYLAND_CLIENT_FOUND AND TARGET Qt6::GuiPrivate)
   target_link_libraries(folio_core PUBLIC Qt6::GuiPrivate PkgConfig::WAYLAND_CLIENT)
   target_compile_definitions(folio_core PRIVATE FOLIO_WAYLAND_FOREIGN=1)
+  message(STATUS "Wayland xdg-foreign-v2 transient-parent support: enabled")
+elseif(WAYLAND_CLIENT_FOUND)
+  message(WARNING "wayland-client found but Qt6::GuiPrivate missing; Wayland xdg-foreign-v2 transient parents disabled")
+else()
+  message(STATUS "Wayland xdg-foreign-v2 transient-parent support: disabled")
 endif()
 target_compile_options(folio_core PUBLIC -Wall -Wextra)
 
@@ -69,7 +77,14 @@ qt_add_qml_module(folio_core
   RESOURCES ${folio_optional_qml}
 )
 
-add_executable(folio src/main.cpp src/resources.qrc)
+file(GLOB folio_i18n_files CONFIGURE_DEPENDS src/i18n/*.json)
+qt_add_resources(folio_core "folio_assets"
+  PREFIX "/"
+  BASE src
+  FILES src/omarchy.svg ${folio_i18n_files}
+)
+
+add_executable(folio src/main.cpp)
 target_link_libraries(folio PRIVATE folio_core)
 
 # Where an installed Folio finds its bundled plugins: /usr/share/folio/plugins
@@ -81,12 +96,28 @@ if(BUILD_TESTING)
   # The tests compile the same sources, run offscreen, and read the QML they
   # check straight from src/, or whole windows from the resources.
   enable_testing()
-  add_executable(folio_tests tests/folio_tests.cpp src/resources.qrc)
-  target_link_libraries(folio_tests PRIVATE folio_core Qt6::Test)
-  add_test(NAME folio_tests COMMAND folio_tests)
-  set_tests_properties(folio_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
-  # The bundled plugins, which the tests run against stubs.
-  target_compile_definitions(folio_tests PRIVATE FOLIO_PLUGINS="${CMAKE_SOURCE_DIR}/plugins")
+
+  function(folio_add_test)
+    cmake_parse_arguments(ARG "" "NAME" "SOURCES" ${ARGN})
+    add_executable(${ARG_NAME} ${ARG_SOURCES} tests/test_helpers.h)
+    target_link_libraries(${ARG_NAME} PRIVATE folio_core Qt6::Test)
+    # Keep folio_core/folio at Release -O3 while compiling test harnesses at -O1
+    # for fast parallel builds.
+    target_compile_options(${ARG_NAME} PRIVATE $<$<NOT:$<CONFIG:Debug>>:-O1>)
+    # The bundled plugins, which the tests run against stubs.
+    target_compile_definitions(${ARG_NAME} PRIVATE FOLIO_PLUGINS="${CMAKE_SOURCE_DIR}/plugins")
+    add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME})
+    set_tests_properties(${ARG_NAME} PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
+  endfunction()
+
+  folio_add_test(NAME test_fileops SOURCES tests/test_fileops.cpp)
+  folio_add_test(NAME test_ui SOURCES tests/test_ui.cpp)
+  folio_add_test(NAME test_media SOURCES tests/test_media.cpp)
+  folio_add_test(NAME test_places_disks SOURCES tests/test_places_disks.cpp)
+  folio_add_test(NAME test_plugins SOURCES tests/test_plugins.cpp)
+  folio_add_test(NAME test_theme_chooser SOURCES tests/test_theme_chooser.cpp)
+  add_dependencies(test_theme_chooser folio)
+  folio_add_test(NAME test_i18n SOURCES tests/test_i18n.cpp)
 endif()
 
 # `cmake --install build` (with DESTDIR for a package) puts Folio where a
@@ -100,6 +131,7 @@ install(FILES share/folio.portal DESTINATION ${CMAKE_INSTALL_DATADIR}/xdg-deskto
 # D-Bus starts the chooser and FileManager1 by their full path, so it's the
 # one this install puts folio at, not the /usr/bin the source names.
 foreach(service org.freedesktop.impl.portal.desktop.folio.service org.freedesktop.FileManager1.service)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/share/${service}")
   file(READ "share/${service}" service_body)
   string(REPLACE "/usr/bin/folio" "${CMAKE_INSTALL_FULL_BINDIR}/folio" service_body "${service_body}")
   file(WRITE "${CMAKE_BINARY_DIR}/${service}" "${service_body}")

@@ -19,12 +19,16 @@ FolioDialog {
     onScrimClicked: fileOps.dropClash()
     // Each clash starts on Keep Both; "for the others" is asked afresh for
     // each operation.
-    onClashChanged: if (visible) keepBoth.forceActiveFocus()
-    onVisibleChanged: {
+    function reset() {
         forAll.checked = false
         if (visible)
             keepBoth.forceActiveFocus()
     }
+
+    onClashChanged: if (visible && clash.name) keepBoth.forceActiveFocus()
+    onVisibleChanged: reset()
+    // Defensive: focus even if loaded already visible (no false -> true transition).
+    Component.onCompleted: if (visible) reset()
 
     function answer(choice) {
         fileOps.answerClash(choice, forAll.checked && others > 0)
@@ -40,61 +44,36 @@ FolioDialog {
         wrapMode: Text.Wrap
     }
 
-    AbstractButton {
+    FolioCheckBox {
         id: forAll
         visible: dialog.others > 0
-        checkable: true
+        Layout.fillWidth: true
         text: qsTr("Do this for the other %Ln clashes", "", dialog.others)
-        Accessible.name: text
-        Keys.onReturnPressed: toggle()
-        Keys.onEnterPressed: toggle()
-        contentItem: RowLayout {
-            spacing: 10
-            Rectangle {
-                implicitWidth: 18
-                implicitHeight: 18
-                radius: Math.min(3, theme.radius)
-                color: forAll.checked ? theme.accent : "transparent"
-                border.width: forAll.checked ? 0 : 1
-                border.color: forAll.visualFocus ? theme.accent : Qt.alpha(theme.foreground, 0.4)
-                Glyph {
-                    anchors.centerIn: parent
-                    visible: forAll.checked
-                    name: "check"
-                    size: 14
-                    stroke: 2
-                    color: theme.accentForeground
-                }
-            }
-            FolioText {
-                text: forAll.text
-                color: forAll.visualFocus ? theme.brightForeground : theme.foreground
-            }
-        }
     }
 
-    RowLayout {
-        Layout.alignment: Qt.AlignRight
-        spacing: 10
+    actions: [
         PlainButton {
             id: replace
+            width: Math.min(implicitWidth, dialog.actionsWidth)
             text: dialog.merge ? qsTr("Merge") : qsTr("Replace")
             onClicked: dialog.answer("replace")
             KeyNavigation.right: skip
-        }
+        },
         PlainButton {
             id: skip
+            width: Math.min(implicitWidth, dialog.actionsWidth)
             text: qsTr("Skip")
             onClicked: dialog.answer("skip")
             KeyNavigation.left: replace
             KeyNavigation.right: keepBoth
-        }
+        },
         PlainButton {
             id: keepBoth
+            width: Math.min(implicitWidth, dialog.actionsWidth)
             text: qsTr("Keep Both")
             primary: true
             onClicked: dialog.answer("both")
             KeyNavigation.left: skip
         }
-    }
+    ]
 }

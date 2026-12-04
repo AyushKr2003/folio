@@ -32,7 +32,7 @@ FolioDialog {
     // one machine is never offered to the next, nor kept once it's closed.
     // A question takes the keyboard with none of its answers picked, so Tab
     // goes to them and nothing is answered by a stray Enter.
-    onVisibleChanged: {
+    function reset() {
         password.text = ""
         if (visible && question) {
             forceActiveFocus()
@@ -43,6 +43,10 @@ FolioDialog {
             password.forceActiveFocus()
         }
     }
+
+    onVisibleChanged: reset()
+    // Defensive: initialize even if loaded already visible (no false -> true transition).
+    Component.onCompleted: if (visible) reset()
 
     function submit() {
         if (prompt.mounter.canRemember)
@@ -62,7 +66,6 @@ FolioDialog {
         text: prompt.mounter.prompt
         color: theme.foreground
         wrapMode: Text.Wrap
-        textFormat: Text.PlainText
     }
 
     PlainField {
@@ -88,43 +91,14 @@ FolioDialog {
         onAccepted: prompt.submit()
     }
 
-    AbstractButton {
+    FolioCheckBox {
         id: rememberBox
         visible: !prompt.question && prompt.mounter.canRemember
-        checkable: true
+        Layout.fillWidth: true
         text: qsTr("Remember the password in the keyring")
-        Accessible.name: text
-        Keys.onReturnPressed: toggle()
-        Keys.onEnterPressed: toggle()
-        contentItem: RowLayout {
-            spacing: 10
-            Rectangle {
-                implicitWidth: 18
-                implicitHeight: 18
-                radius: Math.min(3, theme.radius)
-                color: rememberBox.checked ? theme.accent : "transparent"
-                border.width: rememberBox.checked ? 0 : 1
-                border.color: rememberBox.visualFocus ? theme.accent : Qt.alpha(theme.foreground, 0.4)
-                Glyph {
-                    anchors.centerIn: parent
-                    visible: rememberBox.checked
-                    name: "check"
-                    size: 14
-                    stroke: 2
-                    color: theme.accentForeground
-                }
-            }
-            FolioText {
-                text: rememberBox.text
-                color: rememberBox.visualFocus ? theme.brightForeground : theme.foreground
-            }
-        }
     }
 
-    RowLayout {
-        Layout.alignment: Qt.AlignRight
-        spacing: 10
-
+    actions: [
         // A question's own answers, none of them the default: going ahead
         // with a server that couldn't be checked takes a deliberate click.
         Repeater {
@@ -132,25 +106,29 @@ FolioDialog {
             PlainButton {
                 required property string modelData
                 required property int index
+                width: Math.min(implicitWidth, prompt.actionsWidth)
                 text: modelData
                 onClicked: prompt.mounter.choose(index)
             }
-        }
+        },
         PlainButton {
             visible: !prompt.question
+            width: Math.min(implicitWidth, prompt.actionsWidth)
             text: qsTr("Cancel")
             onClicked: prompt.mounter.cancel()
-        }
+        },
         PlainButton {
             visible: !prompt.question && prompt.mounter.guestAllowed
+            width: Math.min(implicitWidth, prompt.actionsWidth)
             text: qsTr("Connect as Guest")
             onClicked: prompt.mounter.connectAsGuest()
-        }
+        },
         PlainButton {
             visible: !prompt.question
+            width: Math.min(implicitWidth, prompt.actionsWidth)
             text: prompt.drive ? qsTr("Unlock") : qsTr("Connect")
             primary: true
             onClicked: prompt.submit()
         }
-    }
+    ]
 }

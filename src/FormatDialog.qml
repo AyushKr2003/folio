@@ -43,25 +43,29 @@ FolioDialog {
 
     Keys.onEscapePressed: dialog.close()
 
-    RowLayout {
+    GridLayout {
+        id: driveRow
         Layout.fillWidth: true
-        spacing: 14
-        Glyph { name: "drive"; color: theme.foreground }
+        readonly property bool stacked: dialog.choices.length > 1
+            && width < driveGlyph.implicitWidth + fsButton.implicitWidth + 140
+        columns: stacked ? 2 : 3
+        columnSpacing: 14
+        rowSpacing: 10
+        Glyph { id: driveGlyph; name: "drive"; color: theme.foreground }
         ColumnLayout {
             Layout.fillWidth: true
+            Layout.minimumWidth: 0
             spacing: 2
             FolioText {
                 Layout.fillWidth: true
                 visible: !!dialog.drive && dialog.drive.label.length > 0
                 text: dialog.drive ? dialog.drive.label : ""
-                textFormat: Text.PlainText
                 color: theme.brightForeground
                 elide: Text.ElideRight
             }
             FolioText {
                 Layout.fillWidth: true
                 text: dialog.drive ? dialog.drive.title : ""
-                textFormat: Text.PlainText
                 color: dialog.drive && dialog.drive.label.length > 0 ? theme.secondaryForeground : theme.brightForeground
                 elide: Text.ElideRight
             }
@@ -82,6 +86,11 @@ FolioDialog {
         PlainButton {
             id: fsButton
             visible: dialog.choices.length > 1
+            Layout.columnSpan: driveRow.stacked ? 2 : 1
+            Layout.fillWidth: driveRow.stacked
+            Layout.maximumWidth: driveRow.stacked
+                ? driveRow.width
+                : Math.max(0, driveRow.width - driveGlyph.implicitWidth - 2 * driveRow.columnSpacing)
             text: (dialog.picked.name || "") + "  ▾"
             FolioToolTip {
                 visible: fsButton.hovered && (dialog.picked.detail || "").length > 0
@@ -97,7 +106,7 @@ FolioDialog {
                         required property int index
                         text: modelData.name
                         tip: modelData.detail
-                        keys: dialog.choice === index ? "✓" : ""
+                        checked: dialog.choice === index
                         onTriggered: dialog.choice = index
                     }
                 }
@@ -120,18 +129,18 @@ FolioDialog {
         color: theme.red
         wrapMode: Text.Wrap
     }
-    RowLayout {
-        Layout.alignment: Qt.AlignRight
-        spacing: 10
+    actions: [
         PlainButton {
             id: cancelButton
+            width: Math.min(implicitWidth, dialog.actionsWidth)
             text: qsTr("Cancel")
             onClicked: dialog.close()
-        }
+        },
         PlainButton {
+            width: Math.min(implicitWidth, dialog.actionsWidth)
             text: qsTr("Format")
             destructive: true
             onClicked: dialog.format()
         }
-    }
+    ]
 }

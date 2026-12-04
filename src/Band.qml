@@ -1,22 +1,33 @@
 import QtQuick
 
 // Rubber-band selection: press on empty space and drag a rectangle over
-// items to select them (with Alt, add them to what's selected). A click on
-// empty space without dragging clears the selection. Lives inside a view's
+// items to select them (with Ctrl or Alt, add them to what's selected). A click
+// on empty space without dragging clears the selection. Lives inside a view's
 // content, so the rectangle scrolls with it.
 MouseArea {
     id: band
 
     // The GridView or ListView, and the area each item takes in it.
     required property var view
-    required property var rectOf
+    // Uniform row height for a single-column ListView; when set, `rectOf` and
+    // `rangeFor` are computed automatically.
+    property int rowHeight: 0
+    property var rectOf: rowHeight > 0
+        ? (i) => Qt.rect(0, i * band.rowHeight, band.view.width, band.rowHeight)
+        : null
     // Optional [first, last] index bounds overlapping `area`, so rubber-band
     // selection in large folders only checks items near the band.
-    property var rangeFor: null
+    property var rangeFor: rowHeight > 0
+        ? (area) => [
+            Math.max(0, Math.floor(area.y / band.rowHeight)),
+            Math.min(band.view.count - 1, Math.floor((area.y + area.height) / band.rowHeight))
+        ]
+        : null
 
     property point start
     property point end
     property bool dragging: false
+    property bool adding: false
     property var before: []
 
     z: -1
@@ -40,7 +51,7 @@ MouseArea {
         start = Qt.point(mouse.x, mouse.y)
         end = start
         dragging = false
-        const adding = (mouse.modifiers & Qt.AltModifier) !== 0
+        adding = (mouse.modifiers & (Qt.AltModifier | Qt.ControlModifier)) !== 0
         before = []
         if (adding && backend.folder.selectedCount > 0)
             for (let i = 0; i < view.count; ++i)
@@ -73,9 +84,10 @@ MouseArea {
             view.contentY = Math.max(0, view.contentY - 16)
     }
     onReleased: {
-        // A click on empty space lets go of the cursor too, so keys that act
-        // on the cursor's item (Delete, F2, Return) have nothing to act on.
-        if (!dragging) {
+        // A plain click on empty space lets go of the cursor too, so keys that
+        // act on the cursor's item (Delete, F2, Return) have nothing to act on.
+        // Holding Ctrl or Alt preserves the current selection.
+        if (!dragging && !adding) {
             backend.folder.clearSelection()
             view.letGo()
         }

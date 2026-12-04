@@ -6,7 +6,9 @@
 #include <QString>
 #include <QStringList>
 #include <QVariantMap>
+#include <atomic>
 #include <memory>
+#include <optional>
 
 // A whole disk (a USB stick, an SD card, an internal drive) as udisks
 // describes it, with what's on it gathered from its partitions and whatever
@@ -45,6 +47,8 @@ struct Disk {
     // Encrypted volumes on it that are unlocked, which hold it until
     // they're locked again.
     QStringList unlocked;
+    // Its partitions' block devices.
+    QStringList partitions;
 };
 
 // Folio's way to udisks2: listing disks and the few changes it makes to
@@ -66,6 +70,9 @@ public:
     virtual QList<Disk> list() = 0;
     virtual QString unmount(const QString &filesystem) = 0;
     virtual QString lock(const QString &encrypted) = 0;
+    // Erases what a partition was (its filesystem's or encryption's
+    // signatures), letting go of it first.
+    virtual QString wipe(const QString &partition) = 0;
     // A new, empty GPT partition table over the whole disk.
     virtual QString makeTable(const Disk &disk) = 0;
     // One partition filling the table, formatted `type` (a FileSystem's)
@@ -80,6 +87,38 @@ public:
     virtual QString open(const Disk &disk, int *fd) = 0;
     // Lets the disk go for good, so it's safe to pull out.
     virtual QString eject(const Disk &disk) = 0;
+
+    // Outcome of formatting a disk or burning an image onto one: `error`
+    // stopped the work, `afterError` is a follow-up step that failed after the
+    // write succeeded (mounting after format, ejecting after burn), and
+    // `completed` is true once the disk was actually formatted or burned.
+    struct WorkResult {
+        QString error;
+        QString afterError;
+        bool completed = false;
+    };
+
+    // The disk currently listed as `identity`, if it's still there and still
+    // the same disk.
+    std::optional<Disk> diskWithId(const QString &identity);
+    // Whether the file at `path` sits on one of `disk`'s mounts, which burning
+    // it would erase halfway through reading it.
+    static bool holds(const Disk &disk, const QString &path);
+    // Unmounts filesystems and locks encrypted volumes on `disk` before
+    // writing to it.
+    QString releaseForWrite(const Disk &disk);
+    // Releases `disk`, verifies it wasn't swapped, wipes partitions, writes a
+    // GPT table with one partition of `type` labeled `label`, and mounts it.
+    WorkResult formatDisk(const Disk &disk, const QString &type, const QString &label,
+                          const std::atomic<bool> &cancelled);
+    // Releases `disk`, opens it exclusively, verifies it wasn't swapped,
+    // writes `image` counting written bytes in `bytes`, and ejects on success.
+    WorkResult burnImage(const Disk &disk, const QString &image, const std::atomic<bool> &cancelled,
+                         std::atomic<qint64> &bytes);
+    // Copies `image` to the open device `fd` in 4 MiB chunks, counting bytes
+    // and stopping when `cancelled` is set; empty, or why it failed.
+    static QString writeImage(const QString &image, int fd, const std::atomic<bool> &cancelled,
+                              std::atomic<qint64> &bytes);
 
     // udisks' objects as GetManagedObjects lists them: object path, then
     // interface (without "org.freedesktop.UDisks2."), then its properties.

@@ -49,20 +49,20 @@ FolioDialog {
         color: theme.foreground
         wrapMode: Text.Wrap
     }
-    RowLayout {
-        Layout.alignment: Qt.AlignRight
-        spacing: 10
+    actions: [
         PlainButton {
             id: cancelButton
+            width: Math.min(implicitWidth, dialog.actionsWidth)
             text: qsTr("Cancel")
             onClicked: dialog.close()
-        }
+        },
         PlainButton {
             id: confirmButton
+            width: Math.min(implicitWidth, dialog.actionsWidth)
             text: dialog.action
             primary: !dialog.erasing
             destructive: dialog.erasing
             onClicked: dialog.accept()
         }
-    }
+    ]
 }

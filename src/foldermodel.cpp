@@ -8,6 +8,7 @@
 #include <QDirIterator>
 #include <QElapsedTimer>
 #include <QRegularExpression>
+#include <QStringConverter>
 #include <QTimeZone>
 #include <QXmlStreamReader>
 #include <QUrl>
@@ -80,8 +81,8 @@ static QCache<QString, QVector<FolderModel::Entry>> &recentListings() {
 
 // The language is part of it: names sort by its alphabet.
 QString FolderModel::cacheKey() const {
-    return m_path + '\n' + (m_showHidden ? "h" : "") + '\n' + m_sort + '\n' + QLocale().name() + '\n'
-           + m_filter.join('\n');
+    return m_path + '\n' + (m_showHidden ? "h" : "") + '\n' + m_sort + '\n' + (m_foldersFirst ? "f" : "") + '\n'
+           + QLocale().name() + '\n' + m_filter.join('\n');
 }
 
 void FolderModel::remember() {
@@ -106,7 +107,8 @@ bool FolderModel::sameListing(const QVector<Entry> &a, const QVector<Entry> &b) 
         // Name, subtitle, icon and details too: a plugin's item keeps its
         // path (its id) when they change.
         if (a[i].path != b[i].path || a[i].size != b[i].size || a[i].modified != b[i].modified
-            || a[i].isDir != b[i].isDir || a[i].name != b[i].name || a[i].extension != b[i].extension
+            || a[i].isDir != b[i].isDir || a[i].kind != b[i].kind || a[i].mime != b[i].mime
+            || a[i].name != b[i].name || a[i].extension != b[i].extension
             || a[i].icon != b[i].icon || a[i].details != b[i].details || a[i].depth != b[i].depth)
             return false;
     return true;
@@ -171,12 +173,23 @@ QHash<int, QByteArray> FolderModel::roleNames() const {
     };
 }
 
+void FolderModel::classBegin() {
+    m_parsing = true;
+}
+
+void FolderModel::componentComplete() {
+    m_parsing = false;
+    if (!m_path.isEmpty())
+        loadPath();
+}
+
 void FolderModel::setShowHidden(bool show) {
     if (show == m_showHidden)
         return;
     m_showHidden = show;
     emit showHiddenChanged();
-    reload();
+    if (!m_parsing)
+        reload();
 }
 
 void FolderModel::setSortMode(const QString &sort) {
@@ -184,19 +197,34 @@ void FolderModel::setSortMode(const QString &sort) {
         return;
     m_sort = sort;
     emit sortModeChanged();
-    reload();
+    if (!m_parsing)
+        reload();
 }
 
-void FolderModel::setPath(const QString &path, const QString &sort) {
+void FolderModel::setFoldersFirst(bool foldersFirst) {
+    if (foldersFirst == m_foldersFirst)
+        return;
+    m_foldersFirst = foldersFirst;
+    emit foldersFirstChanged();
+    if (!m_parsing)
+        reload();
+}
+
+void FolderModel::setPath(const QString &path, const QString &sort, bool foldersFirst) {
     const bool resort = sort != m_sort && sortModes().contains(sort);
     if (resort) {
         m_sort = sort;
         emit sortModeChanged();
     }
+    const bool groupChanged = foldersFirst != m_foldersFirst;
+    if (groupChanged) {
+        m_foldersFirst = foldersFirst;
+        emit foldersFirstChanged();
+    }
     const QString clean = path.isEmpty() || isView(path) ? path : QDir::cleanPath(path);
     if (clean != m_path)
         setPath(clean);
-    else if (resort)
+    else if ((resort || groupChanged) && !m_parsing)
         reload();
 }
 
@@ -209,6 +237,8 @@ void FolderModel::setQuery(const QString &query) {
         forgetExpanded();
     emit queryChanged();
     setSelected({});
+    if (m_parsing)
+        return;
     // Back to the folder: its remembered listing shows at once.
     if (m_query.isEmpty()) {
         if (const auto *cached = recentListings().object(cacheKey()))
@@ -223,7 +253,7 @@ void FolderModel::setItems(const QVariantList &items) {
     m_items = items;
     emit itemsChanged();
     // A plugin's view follows its polls.
-    if (isPluginView(m_path))
+    if (!m_parsing && isPluginView(m_path))
         reload();
 }
 
@@ -232,7 +262,8 @@ void FolderModel::setFilter(const QStringList &filter) {
         return;
     m_filter = filter;
     emit filterChanged();
-    reload();
+    if (!m_parsing)
+        reload();
 }
 
 void FolderModel::setPath(const QString &path) {
@@ -248,12 +279,16 @@ void FolderModel::setPath(const QString &path) {
     m_open.clear();
     emit pathChanged();
     // A search is of one folder; going elsewhere ends it.
-    if (!m_query.isEmpty()) {
+    if (!m_parsing && !m_query.isEmpty()) {
         m_query.clear();
         emit queryChanged();
     }
     setSelected({});
+    if (!m_parsing)
+        loadPath();
+}
 
+void FolderModel::loadPath() {
     // The old folder stays up while the new one is read, which locally takes
     // a few milliseconds: swapping straight from one to the other avoids an
     // empty frame between them. A slow listing (another machine's) clears it
@@ -264,16 +299,19 @@ void FolderModel::setPath(const QString &path) {
         ++m_generation;
         *m_latest = m_generation;
         setLoading(false);
+        setError({});
         clearEntries();
         return;
     }
-    if (const auto *cached = recentListings().object(cacheKey())) {
-        m_staleClear.stop();
-        setEntries(*cached);
-        setError({});
-        emit loaded();
-    } else {
-        m_staleClear.start();
+    if (m_query.isEmpty()) {
+        if (const auto *cached = recentListings().object(cacheKey())) {
+            m_staleClear.stop();
+            setEntries(*cached);
+            setError({});
+            emit loaded();
+        } else {
+            m_staleClear.start();
+        }
     }
     // Plugins' views have nothing to watch: their plugins are polled.
     if (!isPluginView(m_path))
@@ -382,13 +420,10 @@ struct SpecialGlobs {
                 const QByteArray raw = file.readLine().trimmed();
                 if (raw.isEmpty() || raw.startsWith('#'))
                     continue;
-                const qsizetype c1 = raw.indexOf(':');
-                const qsizetype c2 = c1 >= 0 ? raw.indexOf(':', c1 + 1) : -1;
-                if (c2 < 0)
+                const QList<QByteArray> fields = raw.split(':');
+                if (fields.size() < 3)
                     continue;
-                const qsizetype c3 = raw.indexOf(':', c2 + 1);
-                const QString pattern = QString::fromUtf8(
-                    c3 >= 0 ? raw.mid(c2 + 1, c3 - c2 - 1) : raw.mid(c2 + 1));
+                const QString pattern = QString::fromUtf8(fields.at(2));
                 if (pattern.isEmpty())
                     continue;
                 // Simple *.ext pattern (single dot, no extra wildcards).
@@ -468,7 +503,7 @@ std::pair<QString, QString> mimeAndKindForName(const QString &name, const QMimeD
         if (const auto it = extCache.constFind(ext); it != extCache.cend())
             return *it;
         const QString mime = mimes.mimeTypeForFile(QLatin1String("x.") + ext, QMimeDatabase::MatchExtension).name();
-        const QString kind = FolderModel::kindForMime(mime);
+        const QString kind = FolderModel::kindForMime(mime, ext);
         const std::pair<QString, QString> result{mime, kind};
         if (extCache.size() > 4096)
             extCache.clear();
@@ -476,16 +511,31 @@ std::pair<QString, QString> mimeAndKindForName(const QString &name, const QMimeD
         return result;
     }
     const QString mime = mimes.mimeTypeForFile(name, QMimeDatabase::MatchExtension).name();
-    return {mime, FolderModel::kindForMime(mime)};
+    return {mime, FolderModel::kindForMime(mime, ext)};
+}
+
+inline bool skipDotEntry(const char *name, bool showHidden) {
+    if (name[0] != '.')
+        return false;
+    return !showHidden || name[1] == '\0' || (name[1] == '.' && name[2] == '\0');
+}
+
+bool statEntry(int dfd, const char *name, struct stat *st, int *linkError) {
+    *linkError = 0;
+    if (::fstatat(dfd, name, st, 0) == 0)
+        return true;
+    *linkError = errno;
+    return ::fstatat(dfd, name, st, AT_SYMLINK_NOFOLLOW) == 0;
 }
 
 FolderModel::Entry entryFromStat(const QString &name, const QString &fullPath, const struct stat *st,
-                                 const QMimeDatabase &mimes) {
+                                 const QMimeDatabase &mimes, int linkError = 0) {
     FolderModel::Entry e;
     e.name = name;
     e.path = fullPath;
+    const bool brokenLink = st && S_ISLNK(st->st_mode);
     e.isDir = st && S_ISDIR(st->st_mode);
-    e.size = (!st || e.isDir) ? 0 : qint64(st->st_size);
+    e.size = brokenLink ? -1 : (!st || e.isDir) ? 0 : qint64(st->st_size);
     if (st)
         e.modified = QDateTime::fromMSecsSinceEpoch(qint64(st->st_mtim.tv_sec) * 1000LL
                                                     + qint64(st->st_mtim.tv_nsec) / 1000000LL,
@@ -493,6 +543,9 @@ FolderModel::Entry entryFromStat(const QString &name, const QString &fullPath, c
     if (e.isDir) {
         e.mime = QStringLiteral("inode/directory");
         e.kind = QStringLiteral("folder");
+    } else if (brokenLink) {
+        e.mime = QStringLiteral("inode/symlink");
+        e.kind = FolderModel::linkKindForError(linkError);
     } else {
         const qsizetype dot = name.lastIndexOf(QLatin1Char('.'));
         const QString ext = dot >= 0 ? name.mid(dot + 1) : QString();
@@ -506,6 +559,20 @@ FolderModel::Entry entryFromStat(const QString &name, const QString &fullPath, c
 
 } // namespace
 
+QString FolderModel::linkKindForError(int err) {
+    if (err == ELOOP)
+        return QStringLiteral("loop");
+    if (err == EACCES || err == EPERM)
+        return QStringLiteral("unreadable");
+    return QStringLiteral("broken");
+}
+
+bool FolderModel::isInvalidLinkKind(const QString &kind) {
+    return kind == QLatin1String("broken")
+        || kind == QLatin1String("loop")
+        || kind == QLatin1String("unreadable");
+}
+
 bool FolderModel::fits(const QStringList &filter, const Entry &entry) {
     if (filter.isEmpty() || entry.isDir)
         return true;
@@ -518,40 +585,272 @@ bool FolderModel::fits(const QStringList &filter, const Entry &entry) {
     return compiled->matches(entry);
 }
 
-QString FolderModel::kindForMime(const QString &mime) {
+static QString kindForExtension(const QString &extension) {
+    const QString ext = extension.toLower();
+    // Extensions that shared-mime-info leaves as application/octet-stream.
+    static const QHash<QString, QString> byExt{
+        {"zig", QStringLiteral("code")},       {"jsx", QStringLiteral("code")},
+        {"vue", QStringLiteral("code")},       {"svelte", QStringLiteral("code")},
+        {"swift", QStringLiteral("code")},     {"bash", QStringLiteral("code")},
+        {"zsh", QStringLiteral("code")},       {"ini", QStringLiteral("code")},
+        {"conf", QStringLiteral("code")},      {"cfg", QStringLiteral("code")},
+        {"env", QStringLiteral("code")},
+        {"sqlite", QStringLiteral("database")},{"db", QStringLiteral("database")},
+        {"accdb", QStringLiteral("database")},
+        {"otf", QStringLiteral("font")},       {"pcf", QStringLiteral("font")},
+        {"vhd", QStringLiteral("disc")},
+    };
+    return byExt.value(ext, QStringLiteral("other"));
+}
+
+QString FolderModel::kindForMime(const QString &mime, const QString &extension) {
     if (mime == "inode/directory") return QStringLiteral("folder");
     if (mime == "application/pdf") return QStringLiteral("pdf");
     if (mime.startsWith("image/")) return QStringLiteral("image");
     if (mime.startsWith("video/")) return QStringLiteral("video");
     if (mime.startsWith("audio/")) return QStringLiteral("audio");
-    if (mime.startsWith("text/")) return QStringLiteral("text");
+    if (mime.startsWith("font/")) return QStringLiteral("font");
+    if (mime == "application/octet-stream" || mime == "application/x-zerosize")
+        return extension.isEmpty() ? QStringLiteral("other") : kindForExtension(extension);
     // Per-thread cache avoids taking QMimeDatabase's global lock on every file
     // in a large folder across concurrent listing threads.
     thread_local QHash<QString, QString> cache;
     if (const auto it = cache.constFind(mime); it != cache.cend())
         return *it;
-    QString kind = QStringLiteral("other");
-    // Anything readable as text (source code, config, JSON, Ruby, ...) is
-    // text, whatever its own type is called.
-    static const QMimeDatabase types;
-    if (types.mimeTypeForName(mime).inherits("text/plain")) {
-        kind = QStringLiteral("text");
+
+    static const QHash<QString, QString> byMime{
+        // Spreadsheets.
+        {"text/csv", QStringLiteral("spreadsheet")},
+        {"text/tab-separated-values", QStringLiteral("spreadsheet")},
+        {"application/vnd.oasis.opendocument.spreadsheet", QStringLiteral("spreadsheet")},
+        {"application/vnd.oasis.opendocument.spreadsheet-flat-xml", QStringLiteral("spreadsheet")},
+        {"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", QStringLiteral("spreadsheet")},
+        {"application/vnd.ms-excel", QStringLiteral("spreadsheet")},
+        {"application/vnd.ms-excel.sheet.macroEnabled.12", QStringLiteral("spreadsheet")},
+        {"application/vnd.apple.numbers", QStringLiteral("spreadsheet")},
+        {"application/x-gnumeric", QStringLiteral("spreadsheet")},
+        // Presentations.
+        {"application/vnd.oasis.opendocument.presentation", QStringLiteral("presentation")},
+        {"application/vnd.oasis.opendocument.presentation-flat-xml", QStringLiteral("presentation")},
+        {"application/vnd.openxmlformats-officedocument.presentationml.presentation", QStringLiteral("presentation")},
+        {"application/vnd.ms-powerpoint", QStringLiteral("presentation")},
+        {"application/vnd.ms-powerpoint.presentation.macroEnabled.12", QStringLiteral("presentation")},
+        {"application/vnd.apple.keynote", QStringLiteral("presentation")},
+        // Rich documents and ebooks.
+        {"application/vnd.oasis.opendocument.text", QStringLiteral("document")},
+        {"application/vnd.oasis.opendocument.text-flat-xml", QStringLiteral("document")},
+        {"application/vnd.openxmlformats-officedocument.wordprocessingml.document", QStringLiteral("document")},
+        {"application/msword", QStringLiteral("document")},
+        {"application/vnd.ms-word", QStringLiteral("document")},
+        {"application/rtf", QStringLiteral("document")},
+        {"text/rtf", QStringLiteral("document")},
+        {"application/epub+zip", QStringLiteral("document")},
+        {"application/vnd.apple.pages", QStringLiteral("document")},
+        {"application/x-abiword", QStringLiteral("document")},
+        {"application/x-fictionbook+xml", QStringLiteral("document")},
+        // Fonts.
+        {"application/vnd.ms-fontobject", QStringLiteral("font")},
+        // Databases.
+        {"application/vnd.sqlite3", QStringLiteral("database")},
+        {"application/x-sqlite3", QStringLiteral("database")},
+        {"application/x-sqlite2", QStringLiteral("database")},
+        {"application/vnd.ms-access", QStringLiteral("database")},
+        {"application/x-msaccess", QStringLiteral("database")},
+        {"application/x-dbf", QStringLiteral("database")},
+        {"application/x-lmdb", QStringLiteral("database")},
+        // Installable packages.
+        {"application/vnd.debian.binary-package", QStringLiteral("package")},
+        {"application/x-rpm", QStringLiteral("package")},
+        {"application/vnd.appimage", QStringLiteral("package")},
+        {"application/x-iso9660-appimage", QStringLiteral("package")},
+        {"application/vnd.flatpak", QStringLiteral("package")},
+        {"application/vnd.flatpak.ref", QStringLiteral("package")},
+        {"application/vnd.flatpak.repo", QStringLiteral("package")},
+        {"application/vnd.android.package-archive", QStringLiteral("package")},
+        {"application/x-alpine-package-keeper-package", QStringLiteral("package")},
+        {"application/x-msi", QStringLiteral("package")},
+        {"application/vnd.snap", QStringLiteral("package")},
+        // Optical discs and disk images.
+        {"application/x-iso9660-image", QStringLiteral("disc")},
+        {"application/x-cd-image", QStringLiteral("disc")},
+        {"application/x-raw-disk-image", QStringLiteral("disc")},
+        {"application/vnd.efi.img", QStringLiteral("disc")},
+        {"application/vnd.efi.iso", QStringLiteral("disc")},
+        {"application/x-apple-diskimage", QStringLiteral("disc")},
+        {"application/x-qemu-disk", QStringLiteral("disc")},
+        {"application/x-vmdk-disk", QStringLiteral("disc")},
+        {"application/x-vhdx-disk", QStringLiteral("disc")},
+        {"application/x-vhd-disk", QStringLiteral("disc")},
+        {"application/x-nrg", QStringLiteral("disc")},
+        {"application/x-cue", QStringLiteral("disc")},
+        // Archives (compressed tars are matched by suffix below).
+        {"application/zip", QStringLiteral("archive")},
+        {"application/x-tar", QStringLiteral("archive")},
+        {"application/gzip", QStringLiteral("archive")},
+        {"application/x-xz", QStringLiteral("archive")},
+        {"application/x-bzip2", QStringLiteral("archive")},
+        {"application/zstd", QStringLiteral("archive")},
+        {"application/x-lz4", QStringLiteral("archive")},
+        {"application/x-lzip", QStringLiteral("archive")},
+        {"application/x-lzma", QStringLiteral("archive")},
+        {"application/x-7z-compressed", QStringLiteral("archive")},
+        {"application/vnd.rar", QStringLiteral("archive")},
+        {"application/x-rar", QStringLiteral("archive")},
+        {"application/vnd.ms-cab-compressed", QStringLiteral("archive")},
+        {"application/x-cpio", QStringLiteral("archive")},
+        // Binary executables and shared libraries.
+        {"application/x-executable", QStringLiteral("executable")},
+        {"application/x-pie-executable", QStringLiteral("executable")},
+        {"application/x-sharedlib", QStringLiteral("executable")},
+        {"application/x-ms-dos-executable", QStringLiteral("executable")},
+        {"application/vnd.microsoft.portable-executable", QStringLiteral("executable")},
+        {"application/x-msdownload", QStringLiteral("executable")},
+        {"application/x-dosexec", QStringLiteral("executable")},
+        {"application/x-mach-binary", QStringLiteral("executable")},
+        {"application/x-object", QStringLiteral("executable")},
+        // Binary formats misnamed under text/x-* (Qt implicitly makes all text/* inherit text/plain).
+        {"text/x-devicetree-binary", QStringLiteral("other")},
+        {"text/x-gcode-gx", QStringLiteral("other")},
+        // Plain-text prose under text/x-* (overrides the text/x-* -> code fallback).
+        {"text/x-log", QStringLiteral("text")},
+        {"text/x-readme", QStringLiteral("text")},
+        {"text/x-rst", QStringLiteral("text")},
+        {"text/x-authors", QStringLiteral("text")},
+        {"text/x-changelog", QStringLiteral("text")},
+        {"text/x-copying", QStringLiteral("text")},
+        {"text/x-credits", QStringLiteral("text")},
+        {"text/x-install", QStringLiteral("text")},
+        {"text/x-todo-txt", QStringLiteral("text")},
+        {"text/x-nfo", QStringLiteral("text")},
+        {"text/x-setext", QStringLiteral("text")},
+        {"text/x-txt2tags", QStringLiteral("text")},
+        {"text/x-uri", QStringLiteral("text")},
+        {"text/x-lrc", QStringLiteral("text")},
+        {"text/x-microdvd", QStringLiteral("text")},
+        {"text/x-mpl2", QStringLiteral("text")},
+        {"text/x-mpsub", QStringLiteral("text")},
+        {"text/x-ssa", QStringLiteral("text")},
+        {"text/x-subviewer", QStringLiteral("text")},
+        // Code, scripts, markup and structured config/data.
+        {"text/css", QStringLiteral("code")},
+        {"text/html", QStringLiteral("code")},
+        {"text/javascript", QStringLiteral("code")},
+        {"text/jscript", QStringLiteral("code")},
+        {"text/julia", QStringLiteral("code")},
+        {"text/rust", QStringLiteral("code")},
+        {"text/sgml", QStringLiteral("code")},
+        {"text/slint", QStringLiteral("code")},
+        {"text/tcl", QStringLiteral("code")},
+        {"text/vbscript", QStringLiteral("code")},
+        {"text/vnd.trolltech.linguist", QStringLiteral("code")},
+        {"text/xml", QStringLiteral("code")},
+        {"text/yaml", QStringLiteral("code")},
+        // Scripts whose shared-mime-info entries inherit application/x-executable rather than text/plain.
+        {"text/x-shellscript", QStringLiteral("code")},
+        {"text/x-sh", QStringLiteral("code")},
+        {"text/x-csh", QStringLiteral("code")},
+        {"text/x-awk", QStringLiteral("code")},
+        {"text/x-gawk", QStringLiteral("code")},
+        {"text/x-nawk", QStringLiteral("code")},
+        {"text/x-sed", QStringLiteral("code")},
+        {"text/x-gradle", QStringLiteral("code")},
+        {"application/json", QStringLiteral("code")},
+        {"application/json5", QStringLiteral("code")},
+        {"application/toml", QStringLiteral("code")},
+        {"application/yaml", QStringLiteral("code")},
+        {"application/x-yaml", QStringLiteral("code")},
+        {"application/xml", QStringLiteral("code")},
+        {"application/javascript", QStringLiteral("code")},
+        {"application/x-javascript", QStringLiteral("code")},
+        {"application/ecmascript", QStringLiteral("code")},
+        {"application/typescript", QStringLiteral("code")},
+        {"application/x-shellscript", QStringLiteral("code")},
+        {"application/x-ruby", QStringLiteral("code")},
+        {"application/x-perl", QStringLiteral("code")},
+        {"application/x-php", QStringLiteral("code")},
+        {"application/sql", QStringLiteral("code")},
+        {"application/x-bat", QStringLiteral("code")},
+        {"application/x-powershell", QStringLiteral("code")},
+        {"application/x-fishscript", QStringLiteral("code")},
+        {"application/x-nuscript", QStringLiteral("code")},
+        {"application/x-gdscript", QStringLiteral("code")},
+        {"application/x-godot-shader", QStringLiteral("code")},
+        {"application/vnd.dart", QStringLiteral("code")},
+        {"application/vnd.coffeescript", QStringLiteral("code")},
+        {"application/x-desktop", QStringLiteral("code")},
+        {"application/x-m4", QStringLiteral("code")},
+        {"application/x-asp", QStringLiteral("code")},
+        {"application/xsd", QStringLiteral("code")},
+    };
+
+    QString kind;
+    if (const auto it = byMime.constFind(mime); it != byMime.cend()) {
+        kind = *it;
+    } else if (mime.startsWith("application/font-") || mime.startsWith("application/x-font-")) {
+        kind = QStringLiteral("font");
+    } else if (mime.endsWith("-compressed-tar")) {
+        kind = QStringLiteral("archive");
     } else {
-        static const QStringList archives{"application/zip", "application/x-tar", "application/gzip",
-                                          "application/x-xz", "application/zstd", "application/x-7z-compressed",
-                                          "application/x-compressed-tar", "application/x-zstd-compressed-tar",
-                                          "application/vnd.rar", "application/x-iso9660-image"};
-        // Every compressed tar too: .tar.xz, .tar.bz2, .tar.lz4 and the rest.
-        if (archives.contains(mime) || mime.endsWith("-compressed-tar"))
-            kind = QStringLiteral("archive");
+        // Gate text/x-* and +json/+xml/+yaml on text/plain inheritance so binary
+        // formats like .dtb (text/x-devicetree-binary) or Visio .vsdx stay "other".
+        static const QMimeDatabase types;
+        const bool isPlainText = mime == "text/plain" || types.mimeTypeForName(mime).inherits("text/plain");
+        if (isPlainText && (mime.startsWith("text/x-") || mime.endsWith("+json")
+                            || mime.endsWith("+xml") || mime.endsWith("+yaml"))) {
+            kind = QStringLiteral("code");
+        } else if (isPlainText || (mime.startsWith("text/") && !mime.startsWith("text/x-"))) {
+            kind = QStringLiteral("text");
+        } else {
+            kind = QStringLiteral("other");
+        }
     }
     cache.insert(mime, kind);
     return kind;
 }
 
+static QString exactFilename(const char *raw) {
+    // A lossy decode could give this entry another file's path. A leading
+    // U+FEFF is part of a filename, not an encoding marker (QFile::decodeName
+    // strips it on Qt 6, so decode with ConvertInitialBom).
+    using Flag = QStringConverter::Flag;
+    QStringDecoder decode(QStringDecoder::Utf8, Flag::Stateless | Flag::ConvertInitialBom);
+    const QString name = decode(QByteArrayView(raw));
+    return decode.hasError() ? QString() : name;
+}
+
+static bool isExactFilename(const char *raw) {
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(raw); *p; ++p)
+        if (*p >= 0x80)
+            return !exactFilename(raw).isNull();
+    return true;
+}
+
+QString FolderModel::refinedKind(const QString &currentKind, const QString &sniffedMime, const QString &extension) {
+    const QString sniffedKind = kindForMime(sniffedMime, extension);
+    if (currentKind.isEmpty() || currentKind == QLatin1String("other") || currentKind == QLatin1String("text")
+        || (sniffedKind != QLatin1String("other") && sniffedKind != QLatin1String("text")))
+        return sniffedKind;
+    return currentKind;
+}
+
+QString FolderModel::typeName(const QString &mime) {
+    static QString cachedLocale;
+    static QHash<QString, QString> cache;
+    const QString locale = QLocale().name();
+    if (locale != cachedLocale) {
+        cachedLocale = locale;
+        cache.clear();
+    }
+    if (const auto it = cache.constFind(mime); it != cache.cend())
+        return *it;
+    const QString comment = QMimeDatabase().mimeTypeForName(mime).comment();
+    cache.insert(mime, comment);
+    return comment;
+}
+
 QVector<FolderModel::Entry> FolderModel::list(const QString &path, bool showHidden, const QString &sort,
                                               QString *error, const std::function<bool()> &stop,
-                                              const QLocale &locale) {
+                                              const QLocale &locale, bool foldersFirst) {
     if (path == recentPath()) {
         // Recents are always most recently used first; that's what they're for.
         return listRecent(recentFile(), showHidden, 200, stop);
@@ -576,24 +875,22 @@ QVector<FolderModel::Entry> FolderModel::list(const QString &path, bool showHidd
     QMimeDatabase mimes;
     while (dirent *ent = ::readdir(dir)) {
         const char *raw = ent->d_name;
-        if (raw[0] == '.') {
-            if (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0'))
-                continue;
-            if (!showHidden)
-                continue;
-        }
+        if (skipDotEntry(raw, showHidden))
+            continue;
         if (stop && stop()) {
             ::closedir(dir);
             return {};
         }
+        const QString name = exactFilename(raw);
+        if (name.isNull())
+            continue;
         struct stat st;
-        const bool ok = ::fstatat(dfd, raw, &st, 0) == 0
-                        || ::fstatat(dfd, raw, &st, AT_SYMLINK_NOFOLLOW) == 0;
-        const QString name = QFile::decodeName(raw);
-        entries.push_back(entryFromStat(name, prefix + name, ok ? &st : nullptr, mimes));
+        int linkError = 0;
+        const bool ok = statEntry(dfd, raw, &st, &linkError);
+        entries.push_back(entryFromStat(name, prefix + name, ok ? &st : nullptr, mimes, linkError));
     }
     ::closedir(dir);
-    sortEntries(entries, sort, locale);
+    sortEntries(entries, sort, locale, foldersFirst);
     return entries;
 }
 
@@ -603,7 +900,8 @@ bool FolderModel::isTrash(const QString &path) {
 
 QVector<FolderModel::Entry> FolderModel::listTrash(const QStringList &trashDirs, const QString &query, bool showHidden,
                                                    const QString &sort, const std::function<bool()> &stop,
-                                                   int limit, const QLocale &locale, const QStringList &filter) {
+                                                   int limit, const QLocale &locale, const QStringList &filter,
+                                                   bool foldersFirst) {
     // A search's limit is for every trash together, and a listing left
     // behind stops before it reads another drive.
     QVector<Entry> entries;
@@ -612,10 +910,10 @@ QVector<FolderModel::Entry> FolderModel::listTrash(const QStringList &trashDirs,
             return {};
         if (!query.isEmpty() && entries.size() >= limit)
             break;
-        entries += query.isEmpty() ? list(dir + "/files", showHidden, sort, nullptr, stop, locale)
-                                   : search(dir + "/files", query, showHidden, sort, stop, limit - entries.size(), locale, filter);
+        entries += query.isEmpty() ? list(dir + "/files", showHidden, sort, nullptr, stop, locale, foldersFirst)
+                                   : search(dir + "/files", query, showHidden, sort, stop, limit - entries.size(), locale, filter, {}, foldersFirst);
     }
-    sortEntries(entries, sort, locale);
+    sortEntries(entries, sort, locale, foldersFirst);
     return entries;
 }
 
@@ -626,15 +924,23 @@ QString FolderModel::typeByContent(const QString &path, const QString &mime) {
 }
 
 FolderModel::Entry FolderModel::entryFor(const QFileInfo &info, const QMimeDatabase &mimes) {
+    const QString path = info.absoluteFilePath();
+    if (info.isSymLink() && !info.exists()) {
+        const QByteArray encoded = QFile::encodeName(path);
+        struct stat st{};
+        int linkError = 0;
+        const bool ok = statEntry(AT_FDCWD, encoded.constData(), &st, &linkError);
+        return entryFromStat(info.fileName(), path, ok ? &st : nullptr, mimes, linkError);
+    }
     Entry e;
     e.name = info.fileName();
-    e.path = info.absoluteFilePath();
+    e.path = path;
     e.isDir = info.isDir();
     e.size = e.isDir ? 0 : info.size();
     e.modified = info.lastModified();
     e.mime = e.isDir ? QStringLiteral("inode/directory")
                      : mimes.mimeTypeForFile(info, QMimeDatabase::MatchExtension).name();
-    e.kind = kindForMime(e.mime);
+    e.kind = kindForMime(e.mime, e.isDir ? QString() : info.suffix());
     e.extension = e.isDir ? QString() : info.suffix().toUpper();
     return e;
 }
@@ -680,7 +986,8 @@ struct SearchFilter {
 QVector<FolderModel::Entry> FolderModel::search(const QString &root, const QString &query, bool showHidden,
                                                 const QString &sort, const std::function<bool()> &stop,
                                                 int limit, const QLocale &locale, const QStringList &filter,
-                                                const std::function<void(const QVector<Entry> &)> &found) {
+                                                const std::function<void(const QVector<Entry> &)> &found,
+                                                bool foldersFirst) {
     QVector<Entry> entries;
     // What's been found since `found` was last told.
     qsizetype told = 0;
@@ -717,12 +1024,8 @@ QVector<FolderModel::Entry> FolderModel::search(const QString &root, const QStri
         const QString dirPrefix = currentDir.endsWith(QLatin1Char('/')) ? currentDir : currentDir + QLatin1Char('/');
         while (dirent *ent = ::readdir(dir)) {
             const char *raw = ent->d_name;
-            if (raw[0] == '.') {
-                if (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0'))
-                    continue;
-                if (!showHidden)
-                    continue;
-            }
+            if (skipDotEntry(raw, showHidden))
+                continue;
             if (stop && stop()) {
                 ::closedir(dir);
                 return {};
@@ -731,18 +1034,19 @@ QVector<FolderModel::Entry> FolderModel::search(const QString &root, const QStri
             const unsigned char dtype = ent->d_type;
             const bool definitelyDir = dtype == DT_DIR;
             const bool definitelyNonDir = dtype != DT_DIR && dtype != DT_LNK && dtype != DT_UNKNOWN;
-            const QString name = QFile::decodeName(raw);
+            const QString name = exactFilename(raw);
+            if (name.isNull())
+                continue;
 
             // Check name match before stating, when we know it's not a dir (or no ext: filter).
             bool statLoaded = false;
             bool lstatLoaded = false;
+            int linkError = 0;
             struct stat st{};
             struct stat lst{};
             const auto loadStat = [&] {
-                if (!statLoaded) {
-                    statLoaded = ::fstatat(dfd, raw, &st, 0) == 0
-                                 || ::fstatat(dfd, raw, &st, AT_SYMLINK_NOFOLLOW) == 0;
-                }
+                if (!statLoaded)
+                    statLoaded = statEntry(dfd, raw, &st, &linkError);
                 return statLoaded;
             };
             const auto loadLstat = [&] {
@@ -764,7 +1068,7 @@ QVector<FolderModel::Entry> FolderModel::search(const QString &root, const QStri
                 if (candidate) {
                     const QString fullPath = dirPrefix + name;
                     const bool ok = loadStat();
-                    Entry e = entryFromStat(name, fullPath, ok ? &st : nullptr, mimes);
+                    Entry e = entryFromStat(name, fullPath, ok ? &st : nullptr, mimes, linkError);
                     e.name = fullPath.startsWith(rootPrefix) ? fullPath.mid(rootPrefix.size()) : fullPath;
                     // Only what fits a file chooser's filter uses up the limit.
                     if (compiledFilter.matches(e))
@@ -785,7 +1089,7 @@ QVector<FolderModel::Entry> FolderModel::search(const QString &root, const QStri
         ::closedir(dir);
     }
     tell(true);
-    sortEntries(entries, sort, locale);
+    sortEntries(entries, sort, locale, foldersFirst);
     return entries;
 }
 
@@ -804,44 +1108,49 @@ static QCollator collatorFor(const QLocale &locale) {
 
 // The order a sort mode names, read once rather than on every compare.
 struct Order {
-    explicit Order(const QString &sort)
-        : newest(sort == "modified"), oldest(sort == "oldest"), size(sort == "size"), kind(sort == "kind") {}
-    bool newest, oldest, size, kind;
+    explicit Order(const QString &sort, bool foldersFirst = false)
+        : newest(sort == "modified"), oldest(sort == "oldest"), size(sort == "size"), kind(sort == "kind"),
+          foldersFirst(foldersFirst) {}
+    bool newest, oldest, size, kind, foldersFirst;
 
     // Whether `a` comes before `b`, `collate` comparing their names (or,
     // given true, their extensions) as a collator does.
     template <typename Collate>
     bool operator()(const FolderModel::Entry &a, const FolderModel::Entry &b, const Collate &collate) const {
-        // Folders first in every order, as everywhere else on the desktop.
-        if (a.isDir != b.isDir)
+        if (foldersFirst && a.isDir != b.isDir)
             return a.isDir;
         if (newest && a.modified != b.modified)
             return a.modified > b.modified;
         if (oldest && a.modified != b.modified)
             return a.modified < b.modified;
-        // Biggest first; folders have no size of their own and stay by name.
-        if (size && !a.isDir && a.size != b.size)
-            return a.size > b.size;
-        if (kind && !a.isDir) {
+        // Biggest first; folders have no size of their own, so when mixed with
+        // files they sort after them by name.
+        if (size) {
+            if (a.isDir != b.isDir)
+                return !a.isDir;
+            if (!a.isDir && a.size != b.size)
+                return a.size > b.size;
+        }
+        if (kind) {
             if (a.kind != b.kind)
                 return a.kind < b.kind;
-            if (a.extension != b.extension)
+            if (!a.isDir && !b.isDir && a.extension != b.extension)
                 return collate(true) < 0;
         }
         return collate(false) < 0;
     }
 };
 
-void FolderModel::sortEntries(QVector<Entry> &entries, const QString &sort, const QLocale &locale) {
+void FolderModel::sortEntries(QVector<Entry> &entries, const QString &sort, const QLocale &locale, bool foldersFirst) {
     if (entries.size() <= 1)
         return;
     // The C locale's keys keep the case its compare ignores.
     if (locale.language() == QLocale::C) {
-        std::stable_sort(entries.begin(), entries.end(), before(sort, locale));
+        std::stable_sort(entries.begin(), entries.end(), before(sort, locale, foldersFirst));
         return;
     }
     const QCollator collator = collatorFor(locale);
-    const Order comesBefore(sort);
+    const Order comesBefore(sort, foldersFirst);
     const bool byNameOnly = !comesBefore.newest && !comesBefore.oldest && !comesBefore.size && !comesBefore.kind;
     // By name, every entry's key is needed up front. By date, size or kind,
     // compute name keys lazily on ties so sorting a large folder by date or
@@ -878,9 +1187,9 @@ void FolderModel::sortEntries(QVector<Entry> &entries, const QString &sort, cons
     entries = std::move(sorted);
 }
 
-std::function<bool(const FolderModel::Entry &, const FolderModel::Entry &)> FolderModel::before(const QString &sort, const QLocale &locale) {
+std::function<bool(const FolderModel::Entry &, const FolderModel::Entry &)> FolderModel::before(const QString &sort, const QLocale &locale, bool foldersFirst) {
     auto collator = std::make_shared<QCollator>(collatorFor(locale));
-    return [collator, order = Order(sort)](const Entry &a, const Entry &b) {
+    return [collator, order = Order(sort, foldersFirst)](const Entry &a, const Entry &b) {
         return order(a, b, [&](bool extension) {
             return extension ? collator->compare(a.extension, b.extension) : collator->compare(a.name, b.name);
         });
@@ -905,8 +1214,16 @@ QVector<FolderModel::Entry> FolderModel::listRecent(const QString &xbel, bool sh
                 const QDateTime modified = QDateTime::fromString(attrs.value("modified").toString(), Qt::ISODate);
                 if (!when.isValid() || (modified.isValid() && modified > when))
                     when = modified;
-                if (url.isLocalFile())
-                    used.push_back({url.toLocalFile(), when});
+                if (url.isLocalFile()) {
+                    // Fully decoded URLs can replace invalid percent-encoded
+                    // bytes with U+FFFD, pointing Recents at another item.
+                    const QString host = url.host();
+                    const QString path = url.path(QUrl::FullyDecoded);
+                    const QByteArray raw = QByteArray::fromPercentEncoding(url.path(QUrl::FullyEncoded).toLatin1());
+                    if ((host.isEmpty() || host.compare(QLatin1String("localhost"), Qt::CaseInsensitive) == 0)
+                        && path.startsWith(QLatin1Char('/')) && !raw.contains('\0') && QFile::encodeName(path) == raw)
+                        used.push_back({path, when});
+                }
             }
         }
     }
@@ -953,7 +1270,7 @@ QString FolderModel::recentFile() {
 }
 
 void FolderModel::summarize(Entry &entry, bool showHidden) {
-    entry.itemCount = 0;
+    entry.itemCount = -1;
     entry.peek.clear();
     DIR *dir = ::opendir(QFile::encodeName(entry.path).constData());
     if (!dir)
@@ -964,24 +1281,30 @@ void FolderModel::summarize(Entry &entry, bool showHidden) {
                                         QStringLiteral("avif"), QStringLiteral("jxl")};
     // Single-pass count and top-2 lexicographically smallest picture names,
     // matching QDir::Name order without allocating or sorting every filename.
+    int count = 0;
     QString best[2];
     int found = 0;
-    while (dirent *ent = ::readdir(dir)) {
-        const char *raw = ent->d_name;
-        if (raw[0] == '.') {
-            if (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0'))
-                continue;
-            if (!showHidden)
-                continue;
+    for (;;) {
+        errno = 0;
+        dirent *ent = ::readdir(dir);
+        if (!ent) {
+            const int err = errno;
+            ::closedir(dir);
+            if (err != 0)
+                return;
+            break;
         }
-        ++entry.itemCount;
+        const char *raw = ent->d_name;
+        if (skipDotEntry(raw, showHidden) || !isExactFilename(raw))
+            continue;
+        ++count;
         const char *dot = std::strrchr(raw, '.');
         if (!dot || dot[1] == '\0')
             continue;
         const QString ext = QString::fromLatin1(dot + 1).toLower();
         if (!pictures.contains(ext))
             continue;
-        const QString name = QFile::decodeName(raw);
+        const QString name = exactFilename(raw);
         if (found == 0) {
             best[0] = name;
             found = 1;
@@ -1002,7 +1325,7 @@ void FolderModel::summarize(Entry &entry, bool showHidden) {
             }
         }
     }
-    ::closedir(dir);
+    entry.itemCount = count;
     const QString prefix = entry.path.endsWith(QLatin1Char('/')) ? entry.path : entry.path + QLatin1Char('/');
     for (int i = 0; i < found; ++i)
         entry.peek << prefix + best[i];
@@ -1011,28 +1334,31 @@ void FolderModel::summarize(Entry &entry, bool showHidden) {
 static int itemCountBounded(const QString &folder, bool showHidden, const std::function<bool()> &stop, int limit) {
     DIR *dir = ::opendir(QFile::encodeName(folder).constData());
     if (!dir)
-        return 0;
+        return -1;
     int count = 0;
-    while (dirent *ent = ::readdir(dir)) {
-        const char *raw = ent->d_name;
-        if (raw[0] == '.') {
-            if (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0'))
-                continue;
-            if (!showHidden)
-                continue;
+    int scanned = 0;
+    for (;;) {
+        errno = 0;
+        dirent *ent = ::readdir(dir);
+        if (!ent) {
+            const int err = errno;
+            ::closedir(dir);
+            return err != 0 ? -1 : count;
         }
+        const char *raw = ent->d_name;
+        if (skipDotEntry(raw, showHidden))
+            continue;
         if (stop && stop()) {
             ::closedir(dir);
             return -1;
         }
-        ++count;
-        if (limit > 0 && count > limit) {
+        if (limit > 0 && ++scanned > limit) {
             ::closedir(dir);
             return -2;
         }
+        if (isExactFilename(raw))
+            ++count;
     }
-    ::closedir(dir);
-    return count;
 }
 
 int FolderModel::itemCount(const QString &folder, bool showHidden, const std::function<bool()> &stop) {
@@ -1048,6 +1374,7 @@ void FolderModel::reload() {
     const QString path = m_path;
     const bool showHidden = m_showHidden;
     const QString sort = m_sort;
+    const bool foldersFirst = m_foldersFirst;
     const QString query = m_query;
     const QLocale locale;
     const QVariantList items = m_items;
@@ -1082,16 +1409,7 @@ void FolderModel::reload() {
         const bool same = error == m_error && !m_entries.isEmpty() && sameListing(m_entries, entries);
         if (!same)
             setEntries(entries);
-        if (!m_selected.isEmpty()) {
-            QSet<QString> still;
-            for (const Entry &e : m_entries)
-                if (m_selected.contains(e.path))
-                    still.insert(e.path);
-            if (still != m_selected) {
-                m_selected = still;
-                emit selectionChanged();
-            }
-        }
+        pruneSelection();
         // Every drive's trash is watched while the trash is shown, as the home one is.
         for (const QString &dir : trashDirs.mid(1))
             if (!m_watcher.directories().contains(dir + "/files"))
@@ -1101,18 +1419,19 @@ void FolderModel::reload() {
         emit loaded();
         if (error.isEmpty())
             remember();
+        else
+            recentListings().remove(cacheKey());
         countFolders(generation);
     });
-    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [path, showHidden, sort, query, items, filter, expanded, latest, generation, locale] {
+    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [path, showHidden, sort, foldersFirst, query, items, filter, expanded, latest, generation, locale] {
         QString error;
         const auto overtaken = [&] { return *latest != generation; };
         // Finding the drives' trash looks over every mount, so it's done here,
         // off the window's thread.
         const QStringList trashDirs = isTrash(path) ? FileOps::trashDirs() : QStringList();
         auto entries = isPluginView(path) ? listItems(items, query)
-                     : isTrash(path) ? listTrash(trashDirs, query, showHidden, sort, overtaken, 1000, locale, filter)
-                     : query.isEmpty() || path == recentPath() ? list(path, showHidden, sort, &error, overtaken, locale)
-                     : search(path, query, showHidden, sort, overtaken, 1000, locale, filter);
+                     : isTrash(path) ? listTrash(trashDirs, query, showHidden, sort, overtaken, 1000, locale, filter, foldersFirst)
+                     : list(path, showHidden, sort, &error, overtaken, locale, foldersFirst);
         const CompiledFilter compiledFilter(filter);
         if (!isPluginView(path) && !compiledFilter.empty)
             entries.removeIf([&](const Entry &entry) { return !compiledFilter.matches(entry); });
@@ -1124,7 +1443,7 @@ void FolderModel::reload() {
             if (overtaken())
                 break;
             QString why;
-            auto items = list(folder, showHidden, sort, &why, overtaken, locale);
+            auto items = list(folder, showHidden, sort, &why, overtaken, locale, foldersFirst);
             if (!why.isEmpty()) {
                 unread.insert(folder, why);
                 continue;
@@ -1171,15 +1490,7 @@ void FolderModel::countFolders(quint64 generation) {
         }
         if (updated.isEmpty())
             return;
-        std::sort(updated.begin(), updated.end());
-        int i = 0;
-        while (i < updated.size()) {
-            int j = i;
-            while (j + 1 < updated.size() && updated[j + 1] <= updated[j] + 1)
-                ++j;
-            emit dataChanged(index(updated[i]), index(updated[j]), {ItemCountRole});
-            i = j + 1;
-        }
+        emitRowsChanged(std::move(updated), ItemCountRole);
         // QML re-reads its get() snapshots (the current item, which the
         // details column shows) on countChanged, and the counts they show
         // just arrived.
@@ -1208,8 +1519,10 @@ void FolderModel::countFolders(quint64 generation) {
             if (overtaken())
                 return;
             const int c = itemCountBounded(folder.path, showHidden, overtaken, fastPassLimit);
-            if (c == -1)
+            if (overtaken())
                 return;
+            if (c == -1)
+                continue;
             if (c == -2) {
                 large.push_back(folder);
                 continue;
@@ -1229,8 +1542,10 @@ void FolderModel::countFolders(quint64 generation) {
             if (overtaken())
                 return;
             const int c = itemCount(folder.path, showHidden, overtaken);
-            if (c < 0)
+            if (overtaken())
                 return;
+            if (c < 0)
+                continue;
             folder.count = c;
             promise.addResult(QVector<FolderRef>{folder});
         }
@@ -1256,6 +1571,33 @@ QVariantMap FolderModel::toMap(const Entry &entry) {
     };
 }
 
+void FolderModel::emitRowsChanged(QVector<int> rows, int role) {
+    if (rows.isEmpty())
+        return;
+    std::sort(rows.begin(), rows.end());
+    int i = 0;
+    while (i < rows.size()) {
+        int j = i;
+        while (j + 1 < rows.size() && rows[j + 1] <= rows[j] + 1)
+            ++j;
+        emit dataChanged(index(rows[i]), index(rows[j]), {role});
+        i = j + 1;
+    }
+}
+
+void FolderModel::pruneSelection() {
+    if (m_selected.isEmpty())
+        return;
+    QSet<QString> still;
+    for (const Entry &e : std::as_const(m_entries))
+        if (m_selected.contains(e.path))
+            still.insert(e.path);
+    if (still != m_selected) {
+        m_selected = std::move(still);
+        emit selectionChanged();
+    }
+}
+
 void FolderModel::setSelected(const QSet<QString> &paths) {
     if (paths == m_selected)
         return;
@@ -1275,15 +1617,7 @@ void FolderModel::setSelected(const QSet<QString> &paths) {
                 if (!previous.contains(p))
                     if (const auto it = m_pathIndex.constFind(p); it != m_pathIndex.cend())
                         changed.push_back(*it);
-            std::sort(changed.begin(), changed.end());
-            int i = 0;
-            while (i < changed.size()) {
-                int j = i;
-                while (j + 1 < changed.size() && changed[j + 1] == changed[j] + 1)
-                    ++j;
-                emit dataChanged(index(changed[i]), index(changed[j]), {SelectedRole});
-                i = j + 1;
-            }
+            emitRowsChanged(std::move(changed), SelectedRole);
         } else {
             emit dataChanged(index(0), index(m_entries.size() - 1), {SelectedRole});
         }
@@ -1359,6 +1693,7 @@ int FolderModel::indexOf(const QString &name) const {
 void FolderModel::searchHere(quint64 generation) {
     const QString path = m_path, query = m_query, sort = m_sort;
     const bool showHidden = m_showHidden;
+    const bool foldersFirst = m_foldersFirst;
     const QStringList filter = m_filter;
     const QLocale locale;
     const auto latest = m_latest;
@@ -1392,23 +1727,19 @@ void FolderModel::searchHere(quint64 generation) {
             QVector<Entry> all;
             for (const QVector<Entry> &found : watcher->future().results())
                 all += found;
-            sortEntries(all, m_sort);
+            sortEntries(all, m_sort, QLocale(), m_foldersFirst);
             if (!sameListing(m_entries, all))
                 setEntries(all);
             // What was selected and is no longer found isn't selected.
-            QSet<QString> still;
-            for (const Entry &e : std::as_const(m_entries))
-                if (m_selected.contains(e.path))
-                    still.insert(e.path);
-            setSelected(still);
+            pruneSelection();
         }
         setLoading(false);
         emit loaded();
         countFolders(generation);
     });
-    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [path, query, showHidden, sort, filter, locale, latest, generation](QPromise<QVector<Entry>> &promise) {
+    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [path, query, showHidden, sort, foldersFirst, filter, locale, latest, generation](QPromise<QVector<Entry>> &promise) {
         search(path, query, showHidden, sort, [&] { return *latest != generation; }, 1000, locale, filter,
-               [&](const QVector<Entry> &found) { promise.addResult(found); });
+               [&](const QVector<Entry> &found) { promise.addResult(found); }, foldersFirst);
     }));
 }
 
@@ -1417,7 +1748,7 @@ void FolderModel::insertFound(const QVector<Entry> &found) {
         return;
     if (m_entries.isEmpty()) {
         QVector<Entry> sorted = found;
-        sortEntries(sorted, m_sort);
+        sortEntries(sorted, m_sort, QLocale(), m_foldersFirst);
         beginInsertRows({}, 0, int(sorted.size()) - 1);
         m_entries = std::move(sorted);
         m_pathIndexDirty = true;
@@ -1425,7 +1756,7 @@ void FolderModel::insertFound(const QVector<Entry> &found) {
         emit countChanged();
         return;
     }
-    const auto order = before(m_sort);
+    const auto order = before(m_sort, QLocale(), m_foldersFirst);
     for (const Entry &e : found) {
         const int row = int(std::upper_bound(m_entries.begin(), m_entries.end(), e, order) - m_entries.begin());
         beginInsertRows({}, row, row);
@@ -1488,16 +1819,23 @@ void FolderModel::setExpanded(int row, bool expanded) {
         while (end < m_entries.size() && m_entries[end].depth > m_entries[row].depth)
             ++end;
         if (end > row + 1) {
-            QSet<QString> selected = m_selected;
-            for (int r = row + 1; r < end; ++r)
-                selected.remove(m_entries[r].path);
+            QStringList removed;
+            if (!m_selected.isEmpty()) {
+                for (int r = row + 1; r < end; ++r)
+                    if (m_selected.contains(m_entries[r].path))
+                        removed << m_entries[r].path;
+            }
             beginRemoveRows({}, row + 1, end - 1);
             m_entries.remove(row + 1, end - row - 1);
             m_pathIndexDirty = true;
             endRemoveRows();
             emit countChanged();
             // What was selected inside goes with it.
-            setSelected(selected);
+            if (!removed.isEmpty()) {
+                for (const QString &p : removed)
+                    m_selected.remove(p);
+                emit selectionChanged();
+            }
         }
         emit dataChanged(at, at, {ExpandedRole});
         return;
@@ -1511,6 +1849,7 @@ void FolderModel::setExpanded(int row, bool expanded) {
     const quint64 generation = m_generation;
     const bool showHidden = m_showHidden;
     const QString sort = m_sort;
+    const bool foldersFirst = m_foldersFirst;
     const QStringList filter = m_filter;
     const QLocale locale;
     const auto latest = m_latest;
@@ -1557,9 +1896,9 @@ void FolderModel::setExpanded(int row, bool expanded) {
         emit countChanged();
         countFolders(generation);
     });
-    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [folder, showHidden, sort, filter, latest, generation, locale] {
+    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [folder, showHidden, sort, foldersFirst, filter, latest, generation, locale] {
         QString error;
-        auto items = list(folder, showHidden, sort, &error, [&] { return *latest != generation; }, locale);
+        auto items = list(folder, showHidden, sort, &error, [&] { return *latest != generation; }, locale, foldersFirst);
         const CompiledFilter compiledFilter(filter);
         if (!compiledFilter.empty)
             items.removeIf([&](const Entry &entry) { return !compiledFilter.matches(entry); });
@@ -1599,12 +1938,8 @@ void FolderModel::collapseAll() {
     for (const Entry &e : std::as_const(m_entries))
         if (e.depth == 0)
             own.push_back(e);
-    QSet<QString> selected;
-    for (const Entry &e : std::as_const(own))
-        if (m_selected.contains(e.path))
-            selected.insert(e.path);
     setEntries(own);
-    setSelected(selected);
+    pruneSelection();
 }
 
 int FolderModel::indexOfPath(const QString &path) const {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QAbstractListModel>
+#include <QQmlParserStatus>
 #include <functional>
 #include <QDateTime>
 #include <QFileSystemWatcher>
@@ -20,14 +21,16 @@
 class QFileInfo;
 class QMimeDatabase;
 
-class FolderModel : public QAbstractListModel {
+class FolderModel : public QAbstractListModel, public QQmlParserStatus {
     Q_OBJECT
+    Q_INTERFACES(QQmlParserStatus)
     Q_PROPERTY(QString path READ path WRITE setPath NOTIFY pathChanged)
     Q_PROPERTY(int count READ count NOTIFY countChanged)
     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(bool showHidden READ showHidden WRITE setShowHidden NOTIFY showHiddenChanged)
     Q_PROPERTY(QString sortMode READ sortMode WRITE setSortMode NOTIFY sortModeChanged)
+    Q_PROPERTY(bool foldersFirst READ foldersFirst WRITE setFoldersFirst NOTIFY foldersFirstChanged)
     Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
     // Set, the folder lists what matches it here and in every folder below.
     Q_PROPERTY(QString query READ query WRITE setQuery NOTIFY queryChanged)
@@ -93,8 +96,10 @@ public:
     void setShowHidden(bool show);
     QString sortMode() const { return m_sort; }
     void setSortMode(const QString &sort);
-    // Goes to `path` already in `sort`, listing it once.
-    void setPath(const QString &path, const QString &sort);
+    bool foldersFirst() const { return m_foldersFirst; }
+    void setFoldersFirst(bool foldersFirst);
+    // Goes to `path` already in `sort` and `foldersFirst`, listing it once.
+    void setPath(const QString &path, const QString &sort, bool foldersFirst);
     QString query() const { return m_query; }
     void setQuery(const QString &query);
     QVariantList items() const { return m_items; }
@@ -103,6 +108,8 @@ public:
     void setFilter(const QStringList &filter);
 
     void setPath(const QString &path);
+    void classBegin() override;
+    void componentComplete() override;
     Q_INVOKABLE void reload();
     Q_INVOKABLE QVariantMap get(int row) const;
     Q_INVOKABLE int indexOf(const QString &name) const;
@@ -129,7 +136,7 @@ public:
     // folder closes them all.
     bool expandable() const;
     Q_INVOKABLE void setExpanded(int row, bool expanded);
-    Q_INVOKABLE bool isExpanded(int row) const;
+    bool isExpanded(int row) const;
     Q_INVOKABLE void collapseAll();
     // The row of the folder `row` is listed under, or -1 at the top.
     Q_INVOKABLE int parentRow(int row) const;
@@ -146,19 +153,23 @@ public:
     // started with, because the default locale may only be read on the
     // thread that sets it.
     static QVector<Entry> list(const QString &path, bool showHidden, const QString &sort, QString *error,
-                               const std::function<bool()> &stop = {}, const QLocale &locale = QLocale());
+                               const std::function<bool()> &stop = {}, const QLocale &locale = QLocale(),
+                               bool foldersFirst = false);
     static Entry entryFor(const QFileInfo &info, const QMimeDatabase &mimes);
     // An entry as QML reads it, by the names of its fields.
     static QVariantMap toMap(const Entry &entry);
     // A folder's item count and first pictures, for the preview window.
     static void summarize(Entry &entry, bool showHidden);
     // Only how many items a folder holds, for the folder counts, which have
-    // no use for its pictures or their order. Stopped partway, it's -1 (unknown).
+    // no use for its pictures or their order. Stopped partway or unreadable,
+    // it's -1 (unknown).
     static int itemCount(const QString &folder, bool showHidden, const std::function<bool()> &stop = {});
     static QStringList sortModes();
-    static void sortEntries(QVector<Entry> &entries, const QString &sort, const QLocale &locale = QLocale());
+    static void sortEntries(QVector<Entry> &entries, const QString &sort, const QLocale &locale = QLocale(),
+                            bool foldersFirst = false);
     // The order sortEntries() sorts by: whether `a` comes before `b`.
-    static std::function<bool(const Entry &, const Entry &)> before(const QString &sort, const QLocale &locale = QLocale());
+    static std::function<bool(const Entry &, const Entry &)> before(const QString &sort, const QLocale &locale = QLocale(),
+                                                                    bool foldersFirst = false);
     // The Recents view: a path that isn't a folder, listing recently used files.
     static QString recentPath() { return QStringLiteral("recent:"); }
     static QString recentFile();
@@ -174,10 +185,20 @@ public:
     static bool isTrash(const QString &path);
     static QVector<Entry> listTrash(const QStringList &trashDirs, const QString &query, bool showHidden,
                                     const QString &sort, const std::function<bool()> &stop = {}, int limit = 1000,
-                                    const QLocale &locale = QLocale(), const QStringList &filter = {});
+                                    const QLocale &locale = QLocale(), const QStringList &filter = {},
+                                    bool foldersFirst = false);
     // Recents and plugins' views: lists of their own, not folders.
     static bool isView(const QString &path) { return path == recentPath() || isPluginView(path); }
-    static QString kindForMime(const QString &mime);
+    static QString kindForMime(const QString &mime, const QString &extension = {});
+    // Refines `currentKind` from a content-sniffed MIME type, keeping a specific
+    // extension-derived kind when sniffing only yields a generic kind ("text" or "other").
+    static QString refinedKind(const QString &currentKind, const QString &sniffedMime, const QString &extension = {});
+    // The system's own name for a MIME type ("JPEG image"), cached per locale.
+    static QString typeName(const QString &mime);
+    // The kind for an unresolvable symlink from the errno stat/fstatat failed with.
+    static QString linkKindForError(int err);
+    // Whether `kind` is one of the unresolvable symlink kinds ("broken", "loop", "unreadable").
+    static bool isInvalidLinkKind(const QString &kind);
     // Whether an entry fits a filter: folders always do, and a file when any
     // pattern matches, a MIME type ("image/png", "image/*", or a type it
     // inherits) when the pattern has a slash, else a glob for its name,
@@ -195,7 +216,8 @@ public:
     static QVector<Entry> search(const QString &root, const QString &query, bool showHidden, const QString &sort,
                                  const std::function<bool()> &stop = {}, int limit = 1000,
                                  const QLocale &locale = QLocale(), const QStringList &filter = {},
-                                 const std::function<void(const QVector<Entry> &)> &found = {});
+                                 const std::function<void(const QVector<Entry> &)> &found = {},
+                                 bool foldersFirst = false);
 
 signals:
     void pathChanged();
@@ -204,6 +226,7 @@ signals:
     void errorChanged();
     void showHiddenChanged();
     void sortModeChanged();
+    void foldersFirstChanged();
     void queryChanged();
     void itemsChanged();
     void filterChanged();
@@ -216,6 +239,7 @@ signals:
 
 private:
     void setLoading(bool loading);
+    void loadPath();
     // A search of the folder and below, its matches shown as they're found.
     void searchHere(quint64 generation);
     // Matches just found, each put in its place in the folder's order.
@@ -248,10 +272,14 @@ private:
     void failExpanded(const QString &folder, const QString &error);
     void forgetExpanded();
     void setSelected(const QSet<QString> &paths);
+    void pruneSelection();
+    void emitRowsChanged(QVector<int> rows, int role);
     bool m_loading = false;
+    bool m_parsing = false;
     QString m_error;
     bool m_showHidden = false;
     QString m_sort = "name";
+    bool m_foldersFirst = false;
     QString m_query;
     QVariantList m_items;
     QStringList m_filter;

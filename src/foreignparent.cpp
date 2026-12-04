@@ -6,7 +6,9 @@
 #include <QWindow>
 #include <memory>
 
-#ifdef FOLIO_WAYLAND_FOREIGN
+#if defined(FOLIO_WAYLAND_FOREIGN) && QT_CONFIG(wayland)
+#define FOLIO_HAVE_WAYLAND_FOREIGN 1
+#include <QPlatformSurfaceEvent>
 #include <QtGui/qguiapplication_platform.h>
 #include <QtGui/qpa/qplatformwindow_p.h>
 #include <cstring>
@@ -34,7 +36,7 @@ ParsedHandle parse(const QString &parentWindow) {
     return out;
 }
 
-#ifdef FOLIO_WAYLAND_FOREIGN
+#ifdef FOLIO_HAVE_WAYLAND_FOREIGN
 namespace {
 
 // Minimal xdg-foreign-unstable-v2 client bindings (matching
@@ -45,7 +47,7 @@ struct zxdg_imported_v2;
 
 extern const wl_interface zxdg_imported_v2_interface;
 
-const wl_interface *const importerTypes[] = {
+const wl_interface *importerTypes[] = {
     &zxdg_imported_v2_interface,
     nullptr,
 };
@@ -61,7 +63,7 @@ const wl_interface zxdg_importer_v2_interface = {
     0, nullptr,
 };
 
-const wl_interface *const importedTypes[] = {
+const wl_interface *importedTypes[] = {
     &wl_surface_interface,
 };
 
@@ -117,7 +119,8 @@ public:
         if (!m_importer)
             return;
         window->installEventFilter(this);
-        hookWaylandWindow();
+        if (auto *wlWin = hookWaylandWindow(); wlWin && wlWin->surface() && m_window->isVisible())
+            apply();
     }
 
     ~WaylandForeignParent() override {
@@ -171,12 +174,12 @@ private:
         wl_display_roundtrip(m_display);
     }
 
-    void hookWaylandWindow() {
+    QNativeInterface::Private::QWaylandWindow *hookWaylandWindow() {
         if (!m_window || !m_importer)
-            return;
+            return nullptr;
         auto *wlWin = m_window->nativeInterface<QNativeInterface::Private::QWaylandWindow>();
         if (!wlWin)
-            return;
+            return nullptr;
         if (m_hooked != wlWin) {
             m_hooked = wlWin;
             connect(wlWin, &QNativeInterface::Private::QWaylandWindow::surfaceRoleCreated,
@@ -184,8 +187,7 @@ private:
             connect(wlWin, &QNativeInterface::Private::QWaylandWindow::surfaceRoleDestroyed,
                     this, &WaylandForeignParent::clearImported, Qt::UniqueConnection);
         }
-        if (wlWin->surface() && m_window->isVisible())
-            apply();
+        return wlWin;
     }
 
     void apply() {
@@ -235,7 +237,7 @@ void attach(QWindow *window, const QString &parentWindow) {
         return;
     const ParsedHandle parsed = parse(parentWindow);
     if (parsed.kind == ParsedHandle::Kind::Wayland) {
-#ifdef FOLIO_WAYLAND_FOREIGN
+#ifdef FOLIO_HAVE_WAYLAND_FOREIGN
         if (QGuiApplication::platformName().startsWith(QLatin1String("wayland")))
             new WaylandForeignParent(window, parsed.wayland);
 #endif

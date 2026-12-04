@@ -1,21 +1,26 @@
 import QtQuick
 import QtQuick.Layouts
 
-// Renaming (F2): the name with everything but its extension selected, so
-// typing replaces the name and keeps the type. Enter renames, Escape leaves
-// it alone; a clash with an existing name is said here, never overwritten.
+// Renaming (F2), and naming a new folder (Ctrl+Shift+N): the name with
+// everything but its extension selected (or the whole suggested name for a
+// new folder), so typing replaces it right away. Enter renames or creates,
+// Escape leaves disk and undo history untouched; a clash with an existing
+// name is said here, never overwritten.
 FolioDialog {
     id: dialog
 
     property var item: null
+    property string folder: ""
     property string problem: ""
+    readonly property bool creating: folder.length > 0
 
-    title: qsTr("Rename")
-    visible: item !== null
+    title: creating ? qsTr("New Folder") : qsTr("Rename")
+    visible: item !== null || creating
     onScrimClicked: close()
 
     function open(target) {
         problem = ""
+        folder = ""
         item = target
         // From the path: in search results the name is the path from where
         // the search started ("sub/x.txt").
@@ -25,9 +30,22 @@ FolioDialog {
         field.forceActiveFocus()
         field.select(0, dot > 0 ? dot : name.length)
     }
-    function close() { item = null }
+    function openNewFolder(where) {
+        problem = ""
+        item = null
+        folder = where
+        field.text = fileOps.suggestNewFolderName(where)
+        field.forceActiveFocus()
+        field.selectAll()
+    }
+    function close() {
+        item = null
+        folder = ""
+        problem = ""
+    }
     function submit() {
-        problem = fileOps.rename(item.path, field.text)
+        problem = creating ? fileOps.createFolder(folder, field.text)
+                           : fileOps.rename(item.path, field.text)
         if (problem.length > 0)
             return
         close()
@@ -49,21 +67,20 @@ FolioDialog {
         horizontalAlignment: Text.AlignLeft
         visible: dialog.problem.length > 0
         text: dialog.problem
-        textFormat: Text.PlainText
         color: theme.red
         wrapMode: Text.Wrap
     }
-    RowLayout {
-        Layout.alignment: Qt.AlignRight
-        spacing: 10
+    actions: [
         PlainButton {
+            width: Math.min(implicitWidth, dialog.actionsWidth)
             text: qsTr("Cancel")
             onClicked: dialog.close()
-        }
+        },
         PlainButton {
-            text: qsTr("Rename")
+            width: Math.min(implicitWidth, dialog.actionsWidth)
+            text: dialog.creating ? qsTr("New Folder") : qsTr("Rename")
             primary: true
             onClicked: dialog.submit()
         }
-    }
+    ]
 }

@@ -1,6 +1,11 @@
 // Theme watching follows Omacut (MIT, David Heinemeier Hansson).
 #include "theme.h"
+#include "pathwatch.h"
 
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #include <QDir>
 #include <QEvent>
 #include <QFontDatabase>
@@ -30,6 +35,7 @@ const QHash<QString, QColor> &fallbackColors() {
         {"bright_foreground", QColor("#ececf1")},
         {"red", QColor("#f7768e")},
         {"yellow", QColor("#e0af68")},
+        {"green", QColor("#9ece6a")},
         {"blue", QColor("#7aa2f7")},
         {"magenta", QColor("#bb9af7")},
         {"cyan", QColor("#7dcfff")},
@@ -120,7 +126,8 @@ Palette readPalette(const QString &path) {
 
 Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, const QString &events)
     : QObject(parent),
-      m_directory(directory.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current" : directory) {
+      m_directory(directory.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current" : directory),
+      m_liveDesktop(directory.isEmpty()) {
     m_fontFamily = QGuiApplication::font().family();
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(80);
@@ -243,22 +250,11 @@ void Theme::recomputeColors() {
 
 void Theme::reload() {
     refreshRounding();
-    const auto paths = m_watcher.files() + m_watcher.directories();
-    if (!paths.isEmpty())
-        m_watcher.removePaths(paths);
-
     // A theme switch replaces symlinks and files, so watch the parents too and
     // re-arm after every change. Watching the nearest existing ancestor means
     // installing Omarchy later works without restarting the app.
-    QString ancestor = m_directory;
-    while (!QFileInfo::exists(ancestor) && ancestor != "/")
-        ancestor = QFileInfo(ancestor).absolutePath();
-    QStringList candidates{ancestor, QFileInfo(ancestor).absolutePath(), m_directory,
-                           m_directory + "/theme", m_directory + "/theme/colors.toml"};
-    candidates.removeDuplicates();
-    for (const auto &path : candidates)
-        if (QFileInfo::exists(path))
-            m_watcher.addPath(path);
+    armPathWatch(m_watcher, {m_directory, m_directory + "/theme", m_directory + "/theme/colors.toml",
+                             m_directory + "/theme/shell.toml"}, true);
 
     const Palette palette = readPalette(m_directory + "/theme/colors.toml");
     if (palette.colors != m_colors || palette.light != m_light) {
@@ -267,17 +263,51 @@ void Theme::reload() {
         recomputeColors();
         emit changed();
     }
+    if (m_followingFont)
+        readSystemFont(false);
 }
 
 // Folio's text sizes are drawn for Omarchy's default text size, 11pt, at
-// which its base text is 13px; the system's size scales them, up to half
-// again or down by a quarter, past which the rows and columns no longer
-// hold their text.
+// which its base text is 13px; the system's size scales them from 0.75x up to
+// 2.0x so every stop of `omarchy display text size` (9–20px) and accessibility
+// scaling fits without clipping.
 static constexpr qreal designPoints = 11;
 static constexpr int designPixels = 13;
+// Omarchy's shell text size (`omarchy display text size`) anchors 12px == 1.0.
+static constexpr qreal shellDefaultPixels = 12;
+static constexpr qreal minTextScale = 0.75;
+static constexpr qreal maxTextScale = 2.0;
 
 qreal Theme::textScaleFor(qreal points) {
-    return points > 0 ? std::clamp(points / designPoints, 0.75, 1.5) : 1.0;
+    return points > 0 ? std::clamp(points / designPoints, minTextScale, maxTextScale) : 1.0;
+}
+
+qreal Theme::shellTextScale(const QString &shellConfig) {
+    QFile file(shellConfig);
+    if (!file.open(QIODevice::ReadOnly))
+        return 0;
+    bool inFont = false;
+    while (!file.atEnd()) {
+        QString line = QString::fromUtf8(file.readLine());
+        if (const qsizetype comment = line.indexOf('#'); comment >= 0)
+            line.truncate(comment);
+        line = line.trimmed();
+        if (line.isEmpty())
+            continue;
+        if (line.startsWith('[')) {
+            inFont = (line == QLatin1String("[font]"));
+            continue;
+        }
+        if (!inFont)
+            continue;
+        const qsizetype eq = line.indexOf('=');
+        if (eq < 0 || line.left(eq).trimmed() != QLatin1String("base-size"))
+            continue;
+        bool ok = false;
+        const qreal pixels = line.mid(eq + 1).trimmed().toDouble(&ok);
+        return ok && pixels > 0 ? std::clamp(pixels / shellDefaultPixels, minTextScale, maxTextScale) : 0;
+    }
+    return 0;
 }
 
 static QString matchFamily(FcConfig *config, const QString &family) {
@@ -309,24 +339,106 @@ QString Theme::resolveFamily(const QString &family) {
     return resolved;
 }
 
-void Theme::followSystemFont() {
-    m_fontDebounce.setSingleShot(true);
-    m_fontDebounce.setInterval(200);
-    connect(&m_fontDebounce, &QTimer::timeout, this, [this] { readSystemFont(true); });
-    // omarchy-font-set writes the user's fontconfig file; its folder is
-    // watched too, for when it's made.
-    const QString fontconfig = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/fontconfig";
-    QDir().mkpath(fontconfig);
-    m_fontWatcher.addPath(fontconfig);
-    if (QFileInfo::exists(fontconfig + "/fonts.conf"))
-        m_fontWatcher.addPath(fontconfig + "/fonts.conf");
-    connect(&m_fontWatcher, &QFileSystemWatcher::directoryChanged, this, [this, fontconfig] {
-        // A file written anew stops being watched; it's watched again.
-        if (QFileInfo::exists(fontconfig + "/fonts.conf") && !m_fontWatcher.files().contains(fontconfig + "/fonts.conf"))
-            m_fontWatcher.addPath(fontconfig + "/fonts.conf");
-        m_fontDebounce.start();
+void Theme::watchFontConfigs(const QString &rearmPrefix) {
+    // omarchy-font-set rewrites ~/.config/fontconfig/fonts.conf and
+    // omarchy-display-text-size replaces ~/.config/omarchy/shell.toml via
+    // atomic rename (mktemp + mv), so watch each directory (or nearest
+    // existing ancestor when Omarchy's config dir isn't made yet) and re-arm
+    // the changed tree without dropping the other tree's watch.
+    const QString config = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+    armPathWatch(m_fontWatcher, {config + "/fontconfig", config + "/fontconfig/fonts.conf",
+                                 config + "/omarchy", config + "/omarchy/shell.toml"},
+                 false, rearmPrefix);
+}
+
+bool Theme::applyPortalTextScale(const QDBusVariant &value) {
+    QVariant unwrapped = value.variant();
+    // Settings.Read wraps its answer in a second variant; SettingChanged does not.
+    while (unwrapped.userType() == qMetaTypeId<QDBusVariant>())
+        unwrapped = unwrapped.value<QDBusVariant>().variant();
+    bool ok = false;
+    const qreal factor = unwrapped.toDouble(&ok);
+    if (!ok || factor <= 0 || qFuzzyCompare(factor, m_portalTextScale))
+        return false;
+    m_portalTextScale = factor;
+    return true;
+}
+
+void Theme::readPortalTextScale() {
+    // `folio chooser` runs with QT_QPA_PLATFORMTHEME=generic so it never talks
+    // to xdg-desktop-portal while the portal is starting it up; isolated test
+    // Themes (with an explicit directory) stay independent of the host portal.
+    if (!m_liveDesktop || qEnvironmentVariable("QT_QPA_PLATFORMTHEME") == QLatin1String("generic"))
+        return;
+    auto bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected())
+        return;
+    bus.connect(QStringLiteral("org.freedesktop.portal.Desktop"),
+                QStringLiteral("/org/freedesktop/portal/desktop"),
+                QStringLiteral("org.freedesktop.portal.Settings"),
+                QStringLiteral("SettingChanged"),
+                this,
+                SLOT(portalSettingChanged(QString, QString, QDBusVariant)));
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.portal.Desktop"),
+        QStringLiteral("/org/freedesktop/portal/desktop"),
+        QStringLiteral("org.freedesktop.portal.Settings"),
+        QStringLiteral("Read"));
+    call << QStringLiteral("org.gnome.desktop.interface") << QStringLiteral("text-scaling-factor");
+    auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(call), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher] {
+        watcher->deleteLater();
+        const QDBusPendingReply<QDBusVariant> reply = *watcher;
+        if (reply.isValid() && applyPortalTextScale(reply.value()))
+            readSystemFont(false);
     });
-    connect(&m_fontWatcher, &QFileSystemWatcher::fileChanged, this, [this] { m_fontDebounce.start(); });
+}
+
+void Theme::portalSettingChanged(const QString &ns, const QString &key, const QDBusVariant &value) {
+    if (ns != QLatin1String("org.gnome.desktop.interface") || key != QLatin1String("text-scaling-factor"))
+        return;
+    if (applyPortalTextScale(value) && m_followingFont)
+        m_fontDebounce.start();
+}
+
+void Theme::followSystemFont() {
+    m_followingFont = true;
+    m_fontDebounce.setSingleShot(true);
+    m_fontDebounce.setInterval(80);
+    connect(&m_fontDebounce, &QTimer::timeout, this, [this] {
+        readSystemFont(std::exchange(m_reloadFontconfig, false));
+    });
+    // Watch both fontconfig (omarchy-font-set) and ~/.config/omarchy/shell.toml
+    // (omarchy-display-text-size) on one watcher; only fontconfig changes need
+    // a full fontconfig reload, while shell.toml changes only re-read the scale.
+    const QString config = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+    const QString fontconfig = config + "/fontconfig";
+    const QString omarchy = config + "/omarchy";
+    QDir().mkpath(fontconfig);
+    watchFontConfigs();
+    const auto onFontWatchChanged = [this, fontconfig, omarchy](const QString &changed) {
+        const auto fontconfigWatches = [&] {
+            QStringList paths;
+            for (const QString &p : m_fontWatcher.files() + m_fontWatcher.directories())
+                if (p == fontconfig || p.startsWith(fontconfig + '/'))
+                    paths << p;
+            paths.sort();
+            return paths;
+        };
+        const bool isFontconfig = changed == fontconfig || changed.startsWith(fontconfig + '/');
+        const QStringList before = isFontconfig ? QStringList() : fontconfigWatches();
+        watchFontConfigs(isFontconfig ? fontconfig : omarchy);
+        if (isFontconfig || fontconfigWatches() != before)
+            m_reloadFontconfig = true;
+        m_fontDebounce.start();
+    };
+    connect(&m_fontWatcher, &QFileSystemWatcher::directoryChanged, this, onFontWatchChanged);
+    connect(&m_fontWatcher, &QFileSystemWatcher::fileChanged, this, onFontWatchChanged);
+
+    // Non-Omarchy desktops (and resets without shell.toml) scale text through
+    // the xdg-desktop-portal Settings interface.
+    readPortalTextScale();
+
     // The platform theme (qtengine) tells each window when its fonts change.
     qApp->installEventFilter(this);
     // At startup Qt has already loaded the current fontconfig; only live
@@ -335,21 +447,38 @@ void Theme::followSystemFont() {
 }
 
 bool Theme::eventFilter(QObject *watched, QEvent *event) {
-    if (event->type() == QEvent::ThemeChange)
+    if (event->type() == QEvent::ThemeChange) {
+        m_reloadFontconfig = true;
         m_fontDebounce.start();
+    }
     return QObject::eventFilter(watched, event);
+}
+
+qreal Theme::effectiveTextScale(qreal fixedPoints) const {
+    const QString userShell = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/omarchy/shell.toml";
+    if (const qreal scale = shellTextScale(userShell); scale > 0)
+        return scale;
+    if (const qreal scale = shellTextScale(m_directory + "/theme/shell.toml"); scale > 0)
+        return scale;
+    const qreal points = fixedPoints > 0 ? fixedPoints : designPoints;
+    const qreal factor = m_portalTextScale > 0 ? m_portalTextScale : 1.0;
+    return textScaleFor(points * factor);
 }
 
 void Theme::readSystemFont(bool reloadConfig) {
     const QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    QString family;
-    if (!reloadConfig) {
+    // A size-only update keeps the family last resolved: the configuration
+    // Qt started with may predate a fonts.conf change resolved since.
+    QString family = !reloadConfig && fixed.family() == m_requestedFamily ? m_resolvedFamily : QString();
+    if (family.isEmpty() && !reloadConfig) {
         if (FcConfig *current = FcConfigGetCurrent())
             family = matchFamily(current, fixed.family());
     }
     if (family.isEmpty())
         family = resolveFamily(fixed.family());
-    const qreal scale = textScaleFor(fixed.pointSizeF());
+    m_requestedFamily = fixed.family();
+    m_resolvedFamily = family;
+    const qreal scale = effectiveTextScale(fixed.pointSizeF());
     QFont font(family);
     font.setStyleHint(QFont::Monospace);
     font.setPixelSize(qRound(designPixels * scale));

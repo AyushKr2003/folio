@@ -26,6 +26,10 @@ ApplicationWindow {
     }
     color: theme.background
 
+    // Rows and tiles start their drags through this.
+    readonly property alias drags: drags
+    FileDrag { id: drags }
+
     Material.theme: theme.light ? Material.Light : Material.Dark
     Material.accent: theme.accent
     Material.foreground: theme.foreground
@@ -72,9 +76,13 @@ ApplicationWindow {
     // The right pane while the window is split.
     property var rightPane: null
     readonly property bool split: rightPane !== null
+    // Exposed separately from `typing` so FolderPane can read chooser state
+    // without a circular binding back through `activePane.typing`.
+    readonly property bool chooserTyping: !!chooserBar.item && chooserBar.item.typing
+    readonly property bool chooserAsking: !!chooserBar.item && chooserBar.item.asking
     // Whether keys are going into a text field. The right pane can go before
     // the window does when it closes, leaving activePane null.
-    readonly property bool typing: (!!activePane && activePane.typing) || (!!chooserBar.item && chooserBar.item.typing)
+    readonly property bool typing: (!!activePane && activePane.typing) || chooserTyping
 
     // The process works in the folder the window used last shows, in the
     // pane used last, for Omarchy's terminal key to open there.
@@ -116,7 +124,7 @@ ApplicationWindow {
     Shortcut { sequence: "Escape"; enabled: win.helpVisible; onActivated: win.helpVisible = false }
     Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: win.close() }
     Shortcut { sequence: "Ctrl+Alt+N"; enabled: !win.typing; onActivated: win.openSplit() }
-    Shortcut { sequence: "Ctrl+W"; enabled: win.split; onActivated: win.closeSplit() }
+    Shortcut { sequence: "Ctrl+W"; enabled: win.split && !win.rightPane.modalOpen && !(win.activePane && win.activePane.modalOpen); onActivated: win.closeSplit() }
     // Tab moves the keyboard: sidebar, left pane and its details column
     // (while there's an app to pick there), right pane and its details, and
     // around. Shift+Tab goes back.
@@ -161,7 +169,7 @@ ApplicationWindow {
         Keys.onEscapePressed: chooser.cancel()
 
         // The bar across the top; the panes' path bars draw over it.
-        readonly property int barHeight: 60
+        readonly property int barHeight: Math.round(60 * theme.textScale)
         Rectangle {
             width: parent.width
             height: parent.barHeight
@@ -176,15 +184,9 @@ ApplicationWindow {
 
             Sidebar {
                 id: sidebar
-                target: win.activePane ? win.activePane.paneBackend : backend
-                onFinished: win.activePane.focusView()
-                onPlaceChosen: (path) => win.activePane.startAt(path)
-                onRenameRequested: (path) => win.activePane.renameFolder(path)
-                onDeleteRequested: (path) => win.activePane.confirmDelete([path])
-                onTrashRequested: (path) => win.activePane.paneFileOps.trash([path])
-                onFormatRequested: (disk) => win.activePane.formatDrive(disk)
+                pane: win.activePane
                 Layout.topMargin: parent.parent.barHeight
-                Layout.preferredWidth: 190
+                Layout.preferredWidth: Math.round(190 * theme.textScale)
                 Layout.fillHeight: true
             }
             Rectangle { Layout.topMargin: parent.parent.barHeight; Layout.fillHeight: true; implicitWidth: 1; color: Qt.alpha(theme.foreground, 0.12) }

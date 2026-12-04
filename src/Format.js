@@ -18,9 +18,16 @@ function localeFor(name) {
     return locale
 }
 
+// A whole number in the language's digits.
+function integer(n) {
+    return n.toLocaleString(Qt.locale(), "f", 0)
+}
+
 // Each unit is whole with its number, so a language can place and space it
 // its own way ("1,5 Mo"). Only the chosen unit is translated.
 function size(bytes) {
+    if (bytes < 0)
+        return ""
     let i = 0
     let value = bytes
     while (value >= 1000 && i < 4) { value /= 1000; ++i }
@@ -63,18 +70,25 @@ function spaced(text) {
 
 // A folder's contents; nothing until they've been counted.
 function count(n) {
-    return n === 0 ? qsTr("No items") : n > 0 ? qsTr("%Ln items", "", n) : ""
+    return n === 0 ? qsTr("Empty") : n > 0 ? qsTr("%Ln items", "", n) : ""
 }
 
 // What an item is and how big, under its name in the details and the
 // preview; for a plugin's item, its subtitle.
-function summary(item, type) {
+function summary(item, type, kind) {
     if (!item || !item.path)
         return ""
-    if (item.kind === "item")
+    const k = kind || item.kind
+    if (k === "item")
         return item.extension
-    if (item.isDir)
-        return item.itemCount === 0 ? qsTr("Folder · No items") : item.itemCount > 0 ? qsTr("Folder · %Ln items", "", item.itemCount) : qsTr("Folder")
+    if (k === "broken")
+        return qsTr("Broken link")
+    if (k === "loop")
+        return qsTr("Link loop")
+    if (k === "unreadable")
+        return qsTr("Unreadable link")
+    if (k === "folder" || (!kind && item.isDir))
+        return item.itemCount === 0 ? qsTr("Folder · Empty") : item.itemCount > 0 ? qsTr("Folder · %Ln items", "", item.itemCount) : qsTr("Folder")
     return qsTr("%1 · %2").arg(type || item.mime).arg(size(item.size))
 }
 
@@ -82,6 +96,8 @@ function summary(item, type) {
 // shown by their URL, so a picture saved over would otherwise come back
 // with its old pixels.
 function thumb(path, mime, px, modified) {
+    if (mime === "inode/symlink")
+        return ""
     const changed = modified ? modified.getTime() : 0
     return "image://thumb/" + px + "/" + changed + "/" + encodeURIComponent(mime) + "/" + encodeURIComponent(path)
 }
@@ -104,7 +120,47 @@ function page(path, px, modified, paper, ink) {
     return "image://thumb/page/" + px + "/" + changed + "/" + hex(paper) + "/" + hex(ink) + "/" + encodeURIComponent(path)
 }
 
+// The glyph name for a file's kind, shared across list, columns, grid and details.
+function kindGlyph(kind) {
+    switch (kind) {
+    case "folder": return "folder"
+    case "image": return "pictures"
+    case "video": return "videos"
+    case "audio": return "music"
+    case "pdf":
+    case "text":
+    case "document": return "documents"
+    case "code": return "code"
+    case "archive": return "archive"
+    case "disc": return "disc"
+    case "spreadsheet": return "spreadsheet"
+    case "presentation": return "presentation"
+    case "font": return "font"
+    case "database": return "database"
+    case "package": return "package"
+    case "executable": return "executable"
+    default: return "file"
+    }
+}
+
+// The glyph name for an item (a folder, a plugin's item, or a file by its kind).
+function itemGlyph(item, kind) {
+    if (!item)
+        return "file"
+    const k = kind || item.kind
+    if (k === "folder" || (!kind && item.isDir))
+        return "folder"
+    if (k === "item")
+        return item.icon || "file"
+    return kindGlyph(k)
+}
+
 // A key combination as people read it: "Ctrl + C", not "Ctrl+C".
 function keys(text) {
     return text.replace(/(\S)\+(?=\S)/g, "$1 + ")
+}
+
+// Replaces a leading home folder with "~", matching PreviewPane.
+function homeless(path, home) {
+    return home && path && path.startsWith(home + "/") ? "~" + path.slice(home.length) : (path || "")
 }
