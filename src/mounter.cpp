@@ -5,6 +5,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QPointer>
+#include <QProcess>
+#include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
 #include <unistd.h>
@@ -237,7 +239,7 @@ void Mounter::begin(bool drive, bool verified) {
 }
 
 void Mounter::mount(const QString &uri, bool verified) {
-    if (m_operation)
+    if (busy())
         return;
     begin(false, verified);
     m_url = uri;
@@ -251,9 +253,138 @@ void Mounter::mount(const QString &uri, bool verified) {
     g_object_unref(file);
 }
 
+QString Mounter::unlocker() {
+    return QStandardPaths::findExecutable(QStringLiteral("omarchy-drive-unlock"));
+}
+
+bool Mounter::locked(const QString &name) {
+    return !name.isEmpty() && Drives::usageOf(name) == "crypto"
+        && QDir(QStringLiteral("/sys/class/block/%1/holders").arg(name))
+               .entryList(QDir::NoDotAndDotDot | QDir::AllEntries)
+               .isEmpty();
+}
+
 void Mounter::mountVolume(const QString &id) {
-    if (m_operation)
+    if (busy())
         return;
+    GVolume *volume = Drives::find(id);
+    if (!volume) {
+        emit failed(tr("It's no longer connected"));
+        return;
+    }
+    char *path = g_volume_get_identifier(volume, G_VOLUME_IDENTIFIER_KIND_UNIX_DEVICE);
+    const QString device = QFileInfo(QString::fromUtf8(path ? path : "")).canonicalFilePath();
+    g_free(path);
+    g_object_unref(volume);
+    // On Omarchy a locked drive is unlocked as one plugged in is: with its
+    // keyfile, else the password asked for in the shell's card. GVfs then
+    // mounts what's inside without asking again.
+    if (!unlocker().isEmpty() && locked(QFileInfo(device).fileName())) {
+        unlockThenMount(id, device);
+        return;
+    }
+    startVolumeMount(id);
+}
+
+void Mounter::unlockThenMount(const QString &id, const QString &device) {
+    m_unlocking = id;
+    m_unlockingDevice = QFileInfo(device).fileName();
+    auto *process = new QProcess(this);
+    process->setProcessChannelMode(QProcess::ForwardedErrorChannel);
+    process->setStandardOutputFile(QProcess::nullDevice());
+    connect(process, &QProcess::finished, this, [this, process, id](int code, QProcess::ExitStatus status) {
+        process->deleteLater();
+        if (m_unlocking != id)
+            return;
+        // It couldn't ask: the drive's passphrase is asked for here.
+        if (status != QProcess::NormalExit || code != 0) {
+            m_unlocking.clear();
+            startVolumeMount(id);
+            return;
+        }
+        // Unlocked with its keyfile, or the shell's card is asking: the
+        // card says nothing when it's done, so the drive is watched.
+        waitForUnlock();
+    });
+    connect(process, &QProcess::errorOccurred, this, [this, process, id](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart || m_unlocking != id)
+            return;
+        process->deleteLater();
+        m_unlocking.clear();
+        startVolumeMount(id);
+    });
+    process->start(unlocker(), {device});
+}
+
+namespace {
+
+// The unlocked (dm-crypt) device holding the block device `name`, as GIO
+// names its volume once it's unlocked: "/dev/dm-1"; empty while locked.
+QString cleartextOf(const QString &name) {
+    const QStringList holders = QDir(QStringLiteral("/sys/class/block/%1/holders").arg(name))
+                                    .entryList(QDir::NoDotAndDotDot | QDir::AllEntries);
+    return holders.isEmpty() ? QString() : QStringLiteral("/dev/") + holders.first();
+}
+
+bool present(const QString &id) {
+    GVolume *volume = Drives::find(id);
+    if (volume)
+        g_object_unref(volume);
+    return volume != nullptr;
+}
+
+} // namespace
+
+void Mounter::waitForUnlock() {
+    m_unlockWaited = 0;
+    m_sinceUnlock = 0;
+    m_unlockPoll.setInterval(250);
+    m_unlockPoll.disconnect(this);
+    connect(&m_unlockPoll, &QTimer::timeout, this, [this] {
+        const QString id = m_unlocking;
+        const auto done = [this](const QString &volume) {
+            m_unlockPoll.stop();
+            m_unlocking.clear();
+            startVolumeMount(volume);
+            // Unlocked, so what's left is the mount, which never ends when
+            // there's nothing inside to mount.
+            if (m_operation) {
+                m_answered = true;
+                armStallTimer();
+            }
+        };
+        if (locked(m_unlockingDevice)) {
+            if (!present(id)) {
+                m_unlockPoll.stop();
+                m_unlocking.clear();
+                emit failed(tr("It's no longer connected"));
+                return;
+            }
+            m_unlockWaited += m_unlockPoll.interval();
+            // The card dismissed, or never shown: nothing to report.
+            if (m_unlockWaited >= unlockWaitMs) {
+                m_unlockPoll.stop();
+                m_unlocking.clear();
+                emit failed(QString());
+            }
+            return;
+        }
+        // Unlocked: GVfs lists the filesystem inside as a volume of its own,
+        // on the unlocked device, in place of the locked one. With nothing
+        // mountable inside it doesn't, and the locked one's mount says so.
+        const QString cleartext = cleartextOf(m_unlockingDevice);
+        if (!cleartext.isEmpty() && present(cleartext)) {
+            done(cleartext);
+            return;
+        }
+        m_sinceUnlock += m_unlockPoll.interval();
+        if (m_sinceUnlock >= 3000)
+            done(id);
+    });
+    m_unlockPoll.start();
+}
+
+void Mounter::startVolumeMount(const QString &id) {
     GVolume *volume = Drives::find(id);
     if (!volume) {
         emit failed(tr("It's no longer connected"));
@@ -297,15 +428,21 @@ void Mounter::providePassword(const QString &user, const QString &password,
     // a polkit prompt before it isn't cut short.
     if (m_drive && m_cancellable) {
         m_answered = true;
-        // Each reply gets its own minute, from when it went in.
-        const int attempt = ++m_attempt;
-        QTimer::singleShot(stalledAfterMs, this, [this, attempt] {
-            if (attempt != m_attempt || !m_cancellable || m_asking)
-                return;
-            m_lost = true;
-            g_cancellable_cancel(m_cancellable);
-        });
+        armStallTimer();
     }
+}
+
+void Mounter::armStallTimer() {
+    if (!m_cancellable)
+        return;
+    // Each reply gets its own minute, from when it went in.
+    const int attempt = ++m_attempt;
+    QTimer::singleShot(stalledAfterMs, this, [this, attempt] {
+        if (attempt != m_attempt || !m_cancellable || m_asking)
+            return;
+        m_lost = true;
+        g_cancellable_cancel(m_cancellable);
+    });
 }
 
 void Mounter::connectAsGuest() {

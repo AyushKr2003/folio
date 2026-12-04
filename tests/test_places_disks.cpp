@@ -1642,6 +1642,27 @@ private slots:
         QCOMPARE(Drives::usageOf("no-such-device"), QString());
     }
 
+    void mounterUnlocksTheDesktopsWayOnlyWhereThereIsOne()
+    {
+        // omarchy-drive-unlock is on PATH only on Omarchy; elsewhere a
+        // drive's passphrase is asked for in the window.
+        QTemporaryDir bin;
+        const QByteArray path = qgetenv("PATH");
+        const auto restore = qScopeGuard([&] { qputenv("PATH", path); });
+        qputenv("PATH", bin.path().toUtf8());
+        QVERIFY(Mounter::unlocker().isEmpty());
+        write(bin.filePath("omarchy-drive-unlock"), "#!/bin/sh\n");
+        QFile::setPermissions(bin.filePath("omarchy-drive-unlock"), QFile::ReadOwner | QFile::ExeOwner);
+        QCOMPARE(Mounter::unlocker(), bin.filePath("omarchy-drive-unlock"));
+        // Only an encrypted device not unlocked yet is locked: not one that
+        // isn't there, nor the system's own.
+        QVERIFY(!Mounter::locked("no-such-device"));
+        QVERIFY(!Mounter::locked(QString()));
+        const QString root = QFileInfo(QString::fromUtf8(QStorageInfo::root().device())).canonicalFilePath();
+        if (root.startsWith("/dev/"))
+            QVERIFY(!Mounter::locked(QFileInfo(root).fileName()));
+    }
+
     void drivesSayWhatsFreeInTheLanguagesDigits()
     {
         QQmlEngine engine;

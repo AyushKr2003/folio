@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QHash>
+#include <QTimer>
 #include <QObject>
 #include <QString>
 
@@ -17,7 +18,9 @@ typedef struct _GCancellable GCancellable;
 // the window to put to the user, instead of dying silently as it does under
 // `gio mount` with no terminal to ask in. Drives from the sidebar mount
 // here too, their passphrase (an encrypted drive) put to the user the same
-// way; anything udisks needs authorized goes to the session's polkit agent.
+// way, or on Omarchy to omarchy-drive-unlock, which tries the drive's keyfile
+// and asks in the shell as a drive plugged in is asked for; anything udisks
+// needs authorized goes to the session's polkit agent.
 class Mounter : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool asking READ asking NOTIFY askingChanged)
@@ -36,7 +39,7 @@ public:
     explicit Mounter(QObject *parent = nullptr);
     ~Mounter() override;
 
-    bool busy() const { return m_operation != nullptr; }
+    bool busy() const { return m_operation != nullptr || !m_unlocking.isEmpty(); }
     bool asking() const { return m_asking; }
     QString prompt() const { return m_prompt; }
     QString user() const { return m_user; }
@@ -55,6 +58,13 @@ public:
     void mountVolume(const QString &id);
     // How long a drive's mount may run once its passphrase is in.
     static constexpr int stalledAfterMs = 60000;
+    // How long the shell's unlock card may wait for its password.
+    static constexpr int unlockWaitMs = 120000;
+    // The program that unlocks an encrypted drive the desktop's way, empty
+    // where there's none (not Omarchy).
+    static QString unlocker();
+    // Whether the block device `name` (sda1) is encrypted and not unlocked.
+    static bool locked(const QString &name);
 
     // Where GVfs keeps its mounts, and the mount `url` is in (its root,
     // where its row is lit): worked out for SFTP, whose mount is named by
@@ -90,6 +100,10 @@ private:
     void finish();
     void begin(bool drive, bool verified);
     void report(bool ok, bool already, const QString &local, const GError *error);
+    void startVolumeMount(const QString &id);
+    void unlockThenMount(const QString &id, const QString &device);
+    void waitForUnlock();
+    void armStallTimer();
 
     GMountOperation *m_operation = nullptr;
     bool m_verified = false;
@@ -103,6 +117,13 @@ private:
     // Its passphrase was given.
     bool m_answered = false;
     int m_attempt = 0;
+    // The drive omarchy-drive-unlock is unlocking (its id), while it is, and
+    // its block device's name; checked until it's unlocked.
+    QString m_unlocking;
+    QString m_unlockingDevice;
+    QTimer m_unlockPoll;
+    int m_unlockWaited = 0;
+    int m_sinceUnlock = 0;
     QString m_url;
     bool m_asking = false;
     QString m_prompt;
