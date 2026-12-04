@@ -86,9 +86,6 @@ public:
     static QVariantList devicesFrom(const QList<Drives::Volume> &volumes, const QVariantList &drives,
                                     const QList<Mount> &mounts = {});
 
-    // GIO's drives; null for a test's home, which has none.
-    Drives *drives() const { return m_drives; }
-
 signals:
     void changed();
     // A drive is about to be let go of: whatever shows a folder on it

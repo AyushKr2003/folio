@@ -42,12 +42,9 @@ Backend::Backend(const QString &home, QObject *parent)
     });
     connect(&m_mounter, &Mounter::mounted, this, [this](const QString &folder) {
         setBusy({});
-        // A drive opens at its top, or (plugged in) only says it's there.
+        // A drive opens at its top.
         if (std::exchange(m_mountDrive, false)) {
-            if (m_mountOpens)
-                navigate(folder);
-            else
-                showNotice(tr("%1 is mounted").arg(m_mountName));
+            navigate(folder);
             return;
         }
         // The mount's folder is known now, so the plugin's row can light up.
@@ -617,30 +614,12 @@ void Backend::finish(int run, const Plugins::Result &result) {
 }
 
 void Backend::openVolume(const QString &volume, const QString &name) {
-    if (m_mounter.busy()) {
-        // Clicked while it's mounting as it was plugged in: that mount
-        // goes on, and opens the drive once it's done.
-        if (m_mountDrive && !m_mountOpens && m_mounter.volume() == volume) {
-            m_mountOpens = true;
-            setBusy(tr("Opening %1…").arg(m_mountName));
-        }
+    if (m_mounter.busy())
         return;
-    }
     m_mountName = name.isEmpty() ? tr("the drive") : name;
     m_mountDrive = true;
-    m_mountOpens = true;
     setBusy(tr("Opening %1…").arg(m_mountName));
     m_mounter.mountVolume(volume);
-}
-
-bool Backend::mountVolume(const QString &volume, const QString &name) {
-    if (m_mounter.busy())
-        return false;
-    m_mountName = name.isEmpty() ? tr("the drive") : name;
-    m_mountDrive = true;
-    m_mountOpens = false;
-    m_mounter.mountVolume(volume);
-    return true;
 }
 
 void Backend::showNotice(const QString &notice) {
